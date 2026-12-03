@@ -1,6 +1,25 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, status
 
-app = FastAPI(title="Cinema API")
+from app.core.config import get_settings
+from app.core.db import make_engine, make_session_factory
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    engine = make_engine(settings.database_url)
+
+    try:
+        app.state.session_factory = make_session_factory(engine)
+        yield
+    finally:
+        await engine.dispose()
+
+
+app = FastAPI(title="Cinema API", lifespan=lifespan)
 
 
 @app.get("/health", status_code=status.HTTP_200_OK)
