@@ -19,5 +19,5 @@ class UserRepository:
         return await self._session.scalar(stmt)
 
     async def get_by_email(self, email: str) -> User | None:
-        stmt = select(User).where(User.email == email)
+        stmt = select(User).where(User.email == email.lower())
         return await self._session.scalar(stmt)
