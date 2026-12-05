@@ -4,10 +4,11 @@ from unittest.mock import create_autospec
 import pytest
 from pydantic import SecretStr
 
+from app.exceptions import UserAlreadyExists
 from app.models.user import User
 from app.repositories.user import UserRepository
 from app.schemas.user import UserCreate
-from app.services.user import UserAlreadyExists, UserService
+from app.services.user import UserService
 
 data = UserCreate(
     username="test",

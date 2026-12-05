@@ -1,13 +1,10 @@
 import asyncio
 
 from app.core.security import hash_password
+from app.exceptions import UserAlreadyExists
 from app.models.user import User
 from app.repositories.user import UserRepository
 from app.schemas.user import UserCreate
-
-
-class UserAlreadyExists(Exception):
-    pass
 
 
 class UserService:

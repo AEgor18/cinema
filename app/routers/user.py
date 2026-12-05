@@ -1,8 +1,8 @@
 from fastapi import APIRouter, HTTPException, status
 
 from app.dependencies import UserServiceDep
+from app.exceptions import UserAlreadyExists
 from app.schemas.user import UserCreate, UserRead
-from app.services.user import UserAlreadyExists
 
 router = APIRouter(prefix="/users", tags=["User"])
 

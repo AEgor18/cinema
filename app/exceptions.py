@@ -1,0 +1,2 @@
+class UserAlreadyExists(Exception):
+    """В Cinema уже есть пользователь с таким email или именем."""

@@ -1,6 +1,9 @@
+from asyncpg import UniqueViolationError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.exceptions import UserAlreadyExists
 from app.models.user import User
 
 
@@ -10,7 +13,17 @@ class UserRepository:
 
     async def add_user(self, user: User) -> User:
         self._session.add(user)
-        await self._session.flush()
+
+        try:
+            await self._session.flush()
+        except IntegrityError as exc:
+            error = exc.driver_exception
+            if isinstance(error, UniqueViolationError) and error.constraint_name in {
+                "users_email_key",
+                "users_username_key",
+            }:
+                raise UserAlreadyExists from exc
+            raise
 
         return user
 

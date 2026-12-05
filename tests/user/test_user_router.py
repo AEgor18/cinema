@@ -6,9 +6,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.dependencies import get_user_service
+from app.exceptions import UserAlreadyExists
 from app.main import app
 from app.models.user import User, UserStatus
-from app.services.user import UserAlreadyExists, UserService
+from app.services.user import UserService
 
 REGISTRATION_DATA = {
     "username": "anna",
