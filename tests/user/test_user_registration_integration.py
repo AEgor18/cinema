@@ -9,8 +9,10 @@ from sqlalchemy import delete, select, tuple_
 from sqlalchemy.engine import make_url
 
 from app.main import app
+from app.models.email_verification_token import EmailVerificationToken
 from app.models.user import User, UserRole, UserStatus
 from app.repositories.user import UserRepository
+from app.services.email_verification_token import EmailVerificationTokenService
 
 pytestmark = pytest.mark.anyio
 
@@ -66,7 +68,7 @@ def registration_payload() -> dict[str, str]:
     }
 
 
-async def test_registration_commits_user_in_postgresql(registration_db) -> None:
+async def test_registration_commits_user_and_token_in_postgresql(registration_db) -> None:
     register, factory = registration_db
     payload = registration_payload()
     response = await register({**payload, "email": payload["email"].upper()})
@@ -79,6 +81,8 @@ async def test_registration_commits_user_in_postgresql(registration_db) -> None:
     assert body["status"] == "pending"
     assert "password" not in body
     assert "password_hash" not in body
+    assert "token" not in body
+    assert "token_hash" not in body
 
     async with factory() as session:
         saved_user = await session.get(User, user_id)
@@ -89,11 +93,42 @@ async def test_registration_commits_user_in_postgresql(registration_db) -> None:
         assert saved_user.role == UserRole.USER
         assert saved_user.email_verified_at is None
         assert PasswordHash.recommended().verify(PASSWORD, saved_user.password_hash)
+        token_query = select(EmailVerificationToken).where(
+            EmailVerificationToken.user_id == user_id
+        )
+        saved_token = (await session.scalars(token_query)).one()
+        assert saved_token.used_at is None
+
+
+async def test_registration_rolls_back_user_and_token_if_issuance_fails(
+    registration_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    register, factory = registration_db
+    original_issue = EmailVerificationTokenService.issue
+    issued_for: list[UUID] = []
+
+    async def issue_then_fail(service: EmailVerificationTokenService, user_id: UUID) -> str:
+        await original_issue(service, user_id)
+        issued_for.append(user_id)
+        raise RuntimeError("token issuance failed after flush")
+
+    monkeypatch.setattr(EmailVerificationTokenService, "issue", issue_then_fail)
+
+    response = await register(registration_payload())
+
+    assert response.status_code == 500, response.text
+    (user_id,) = issued_for
+    async with factory() as session:
+        assert await session.get(User, user_id) is None
+        token_query = select(EmailVerificationToken).where(
+            EmailVerificationToken.user_id == user_id
+        )
+        assert (await session.scalars(token_query)).first() is None
 
 
 @pytest.mark.parametrize("field", ["email", "username"])
 async def test_registration_rejects_committed_duplicate(registration_db, field) -> None:
-    register, _ = registration_db
+    register, factory = registration_db
     first = registration_payload()
     second = registration_payload()
     second[field] = first[field].upper() if field == "email" else first[field]
@@ -102,6 +137,13 @@ async def test_registration_rejects_committed_duplicate(registration_db, field) 
     assert created.status_code == 201, created.text
     duplicate = await register(second)
     assert duplicate.status_code == 409, duplicate.text
+
+    user_id = UUID(created.json()["id"])
+    async with factory() as session:
+        token_query = select(EmailVerificationToken.id).where(
+            EmailVerificationToken.user_id == user_id
+        )
+        assert (await session.scalars(token_query)).one()
 
 
 @pytest.mark.parametrize("field", ["email", "username"])

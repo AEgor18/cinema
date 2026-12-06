@@ -5,11 +5,15 @@ from app.exceptions import UserAlreadyExists
 from app.models.user import User
 from app.repositories.user import UserRepository
 from app.schemas.user import UserCreate
+from app.services.email_verification_token import EmailVerificationTokenService
 
 
 class UserService:
-    def __init__(self, repository: UserRepository) -> None:
+    def __init__(
+        self, repository: UserRepository, email_service: EmailVerificationTokenService
+    ) -> None:
         self._repository = repository
+        self._email_service = email_service
 
     async def create_user(self, data: UserCreate) -> User:
         existing_email = await self._repository.get_by_email(data.email)
@@ -28,4 +32,7 @@ class UserService:
             birth_date=data.birth_date,
         )
 
-        return await self._repository.add_user(user)
+        user = await self._repository.add_user(user)
+        await self._email_service.issue(user.id)
+
+        return user
