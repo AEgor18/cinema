@@ -1,14 +1,18 @@
 import asyncio
 import os
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from asyncpg import UniqueViolationError
 from httpx2 import ASGITransport, AsyncClient
 from pwdlib import PasswordHash
 from sqlalchemy import delete, select, tuple_
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 
 from app.main import app
+from app.models.email_verification_outbox import EmailVerificationOutbox
 from app.models.email_verification_token import EmailVerificationToken
 from app.models.user import User, UserRole, UserStatus
 from app.repositories.user import UserRepository
@@ -66,6 +70,55 @@ def registration_payload() -> dict[str, str]:
         "password": PASSWORD,
         "birth_date": "2000-01-01",
     }
+
+
+@pytest.fixture
+async def verification_outbox_job(registration_db):
+    register, factory = registration_db
+    response = await register(registration_payload())
+    assert response.status_code == 201, response.text
+
+    async with factory.begin() as session:
+        # Seed a separate token so this fixture also works when registration starts queuing mail.
+        token = EmailVerificationToken(
+            user_id=UUID(response.json()["id"]),
+            token_hash=uuid4().hex + uuid4().hex,
+            expires_at=datetime.now(UTC) + timedelta(minutes=30),
+        )
+        session.add(token)
+        await session.flush()
+        job = EmailVerificationOutbox(token_id=token.id, encrypted_payload=b"test-ciphertext")
+        session.add(job)
+        await session.flush()
+        token_id, job_id = token.id, job.id
+
+    return factory, token_id, job_id
+
+
+async def test_outbox_rejects_second_job_for_same_token(verification_outbox_job) -> None:
+    factory, token_id, _ = verification_outbox_job
+
+    with pytest.raises(IntegrityError) as exc_info:
+        async with factory.begin() as session:
+            session.add(
+                EmailVerificationOutbox(token_id=token_id, encrypted_payload=b"other-ciphertext")
+            )
+            await session.flush()
+
+    assert isinstance(exc_info.value.driver_exception, UniqueViolationError)
+
+
+async def test_outbox_job_is_deleted_with_token(verification_outbox_job) -> None:
+    factory, token_id, job_id = verification_outbox_job
+
+    async with factory.begin() as session:
+        assert await session.get(EmailVerificationOutbox, job_id) is not None
+        await session.execute(
+            delete(EmailVerificationToken).where(EmailVerificationToken.id == token_id)
+        )
+
+    async with factory() as session:
+        assert await session.get(EmailVerificationOutbox, job_id) is None
 
 
 async def test_registration_commits_user_and_token_in_postgresql(registration_db) -> None:
