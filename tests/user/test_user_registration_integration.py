@@ -2,7 +2,7 @@ import asyncio
 import os
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid7
 
 import pytest
 from asyncpg import UniqueViolationError
@@ -129,6 +129,53 @@ async def test_outbox_job_is_deleted_with_token(verification_outbox_job) -> None
 
     async with factory() as session:
         assert await session.get(EmailVerificationOutbox, job_id) is None
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2, 10])
+async def test_list_ready_filters_and_orders_jobs_before_limiting(registration_db, limit) -> None:
+    register, factory = registration_db
+    response = await register(registration_payload())
+    assert response.status_code == 201, response.text
+    user_id = UUID(response.json()["id"])
+
+    # Keep the test clock before the job that registration itself creates.
+    now = datetime(2000, 1, 1, tzinfo=UTC)
+    before = now - timedelta(seconds=1)
+    after = now + timedelta(seconds=1)
+    first_at_boundary, second_at_boundary, oldest, sent, future = sorted(uuid7() for _ in range(5))
+    job_data = [
+        (second_at_boundary, now, None),
+        (future, after, None),
+        (oldest, before, None),
+        (sent, before, before),
+        (first_at_boundary, now, None),
+    ]
+
+    async with factory.begin() as session:
+        for job_id, available_at, sent_at in job_data:
+            token = EmailVerificationToken(
+                id=uuid7(),
+                user_id=user_id,
+                token_hash=uuid4().hex + uuid4().hex,
+                expires_at=after,
+            )
+            session.add(token)
+            await session.flush()
+            session.add(
+                EmailVerificationOutbox(
+                    id=job_id,
+                    token_id=token.id,
+                    encrypted_payload=b"test-ciphertext",
+                    available_at=available_at,
+                    sent_at=sent_at,
+                )
+            )
+
+    async with factory() as session:
+        jobs = await EmailVerificationOutboxRepository(session).list_ready(now=now, limit=limit)
+
+    expected = [oldest, first_at_boundary, second_at_boundary]
+    assert [job.id for job in jobs] == expected[:limit]
 
 
 async def test_registration_commits_user_token_and_outbox_job(registration_db, outbox_key) -> None:
