@@ -56,11 +56,11 @@ async def test_create_user_issues_token_for_saved_user() -> None:
     email_service = create_autospec(EmailVerificationTokenService, instance=True)
     repository.get_by_email.return_value = None
     repository.get_by_username.return_value = None
-    saved_user = User(id=uuid7())
+    saved_user = User(id=uuid7(), email=data.email)
     repository.add_user.return_value = saved_user
 
     result = await UserService(repository, email_service).create_user(data)
 
     assert result is saved_user
     repository.add_user.assert_awaited_once()
-    email_service.issue.assert_awaited_once_with(saved_user.id)
+    email_service.issue.assert_awaited_once_with(user_id=saved_user.id, address=saved_user.email)

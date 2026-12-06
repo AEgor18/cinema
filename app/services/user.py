@@ -33,6 +33,6 @@ class UserService:
         )
 
         user = await self._repository.add_user(user)
-        await self._email_service.issue(user.id)
+        await self._email_service.issue(user_id=user.id, address=user.email)
 
         return user

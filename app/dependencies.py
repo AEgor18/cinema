@@ -4,6 +4,9 @@ from typing import Annotated
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_email_outbox_settings
+from app.core.email_payload import EmailPayloadCipher
+from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
 from app.repositories.user import UserRepository
 from app.services.email_verification_token import EmailVerificationTokenService
@@ -19,8 +22,16 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
 SessionDep = Annotated[AsyncSession, Depends(get_session, scope="function")]
 
 
-def get_email_verification_token_service(session: SessionDep) -> EmailVerificationTokenService:
-    return EmailVerificationTokenService(EmailVerificationTokenRepository(session))
+def get_email_verification_token_service(
+    session: SessionDep,
+) -> EmailVerificationTokenService:
+    settings = get_email_outbox_settings()
+    cipher = EmailPayloadCipher(settings.outbox_encryption_key.get_secret_value())
+    return EmailVerificationTokenService(
+        EmailVerificationTokenRepository(session),
+        EmailVerificationOutboxRepository(session),
+        cipher,
+    )
 
 
 EmailVerificationTokenServiceDep = Annotated[

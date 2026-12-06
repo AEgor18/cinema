@@ -1,22 +1,25 @@
 import asyncio
 import os
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from uuid import UUID, uuid4
 
 import pytest
 from asyncpg import UniqueViolationError
+from cryptography.fernet import Fernet
 from httpx2 import ASGITransport, AsyncClient
 from pwdlib import PasswordHash
 from sqlalchemy import delete, select, tuple_
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
+from app.core.email_payload import EmailPayloadCipher
 from app.main import app
 from app.models.email_verification_outbox import EmailVerificationOutbox
 from app.models.email_verification_token import EmailVerificationToken
 from app.models.user import User, UserRole, UserStatus
+from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.user import UserRepository
-from app.services.email_verification_token import EmailVerificationTokenService
 
 pytestmark = pytest.mark.anyio
 
@@ -29,7 +32,14 @@ def anyio_backend():
 
 
 @pytest.fixture
-async def registration_db(monkeypatch: pytest.MonkeyPatch):
+def outbox_key(monkeypatch: pytest.MonkeyPatch) -> str:
+    key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("CINEMA_OUTBOX_ENCRYPTION_KEY", key)
+    return key
+
+
+@pytest.fixture
+async def registration_db(monkeypatch: pytest.MonkeyPatch, outbox_key):
     test_url = os.getenv("CINEMA_TEST_DATABASE_URL")
     if not test_url:
         pytest.skip("Set CINEMA_TEST_DATABASE_URL to run the PostgreSQL integration tests")
@@ -121,7 +131,7 @@ async def test_outbox_job_is_deleted_with_token(verification_outbox_job) -> None
         assert await session.get(EmailVerificationOutbox, job_id) is None
 
 
-async def test_registration_commits_user_and_token_in_postgresql(registration_db) -> None:
+async def test_registration_commits_user_token_and_outbox_job(registration_db, outbox_key) -> None:
     register, factory = registration_db
     payload = registration_payload()
     response = await register({**payload, "email": payload["email"].upper()})
@@ -151,32 +161,42 @@ async def test_registration_commits_user_and_token_in_postgresql(registration_db
         )
         saved_token = (await session.scalars(token_query)).one()
         assert saved_token.used_at is None
+        job_query = select(EmailVerificationOutbox).where(
+            EmailVerificationOutbox.token_id == saved_token.id
+        )
+        job = (await session.scalars(job_query)).one()
+        assert job.sent_at is None
+        notice = EmailPayloadCipher(outbox_key).decrypt(job.encrypted_payload)
+        assert notice.recipient == payload["email"]
+        assert sha256(notice.token.encode("utf-8")).hexdigest() == saved_token.token_hash
+        assert notice.token not in response.text
 
 
-async def test_registration_rolls_back_user_and_token_if_issuance_fails(
+async def test_registration_rolls_back_all_records_if_outbox_write_fails(
     registration_db, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     register, factory = registration_db
-    original_issue = EmailVerificationTokenService.issue
-    issued_for: list[UUID] = []
+    original_add_job = EmailVerificationOutboxRepository.add_email_job
+    inserted_jobs: list[tuple[UUID, UUID]] = []
 
-    async def issue_then_fail(service: EmailVerificationTokenService, user_id: UUID) -> str:
-        await original_issue(service, user_id)
-        issued_for.append(user_id)
-        raise RuntimeError("token issuance failed after flush")
+    async def add_job_then_fail(
+        repository: EmailVerificationOutboxRepository, job: EmailVerificationOutbox
+    ) -> EmailVerificationOutbox:
+        saved_job = await original_add_job(repository, job)
+        inserted_jobs.append((saved_job.token_id, saved_job.id))
+        raise RuntimeError("outbox write failed after flush")
 
-    monkeypatch.setattr(EmailVerificationTokenService, "issue", issue_then_fail)
+    monkeypatch.setattr(EmailVerificationOutboxRepository, "add_email_job", add_job_then_fail)
+    payload = registration_payload()
 
-    response = await register(registration_payload())
+    response = await register(payload)
 
     assert response.status_code == 500, response.text
-    (user_id,) = issued_for
+    ((token_id, job_id),) = inserted_jobs
     async with factory() as session:
-        assert await session.get(User, user_id) is None
-        token_query = select(EmailVerificationToken).where(
-            EmailVerificationToken.user_id == user_id
-        )
-        assert (await session.scalars(token_query)).first() is None
+        assert await session.scalar(select(User.id).where(User.email == payload["email"])) is None
+        assert await session.get(EmailVerificationToken, token_id) is None
+        assert await session.get(EmailVerificationOutbox, job_id) is None
 
 
 @pytest.mark.parametrize("field", ["email", "username"])
@@ -196,7 +216,11 @@ async def test_registration_rejects_committed_duplicate(registration_db, field) 
         token_query = select(EmailVerificationToken.id).where(
             EmailVerificationToken.user_id == user_id
         )
-        assert (await session.scalars(token_query)).one()
+        token_id = (await session.scalars(token_query)).one()
+        job_query = select(EmailVerificationOutbox.id).where(
+            EmailVerificationOutbox.token_id == token_id
+        )
+        (await session.scalars(job_query)).one()
 
 
 @pytest.mark.parametrize("field", ["email", "username"])
