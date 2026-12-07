@@ -2,6 +2,7 @@ import asyncio
 import os
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from unittest.mock import create_autospec
 from uuid import UUID, uuid4, uuid7
 
 import pytest
@@ -9,17 +10,23 @@ from asyncpg import UniqueViolationError
 from cryptography.fernet import Fernet
 from httpx2 import ASGITransport, AsyncClient
 from pwdlib import PasswordHash
-from sqlalchemy import delete, select, tuple_
+from sqlalchemy import delete, select, tuple_, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from app.core.email_payload import EmailPayloadCipher
+from app.exceptions import TemporaryEmailDeliveryError
 from app.main import app
 from app.models.email_verification_outbox import EmailVerificationOutbox
 from app.models.email_verification_token import EmailVerificationToken
 from app.models.user import User, UserRole, UserStatus
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
+from app.repositories.email_verification_token import EmailVerificationTokenRepository
 from app.repositories.user import UserRepository
+from app.services.email_verification_delivery import (
+    EmailVerificationDeliveryService,
+    VerificationEmailSender,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -178,6 +185,443 @@ async def test_list_ready_filters_and_orders_jobs_before_limiting(registration_d
     assert [job.id for job in jobs] == expected[:limit]
 
 
+@pytest.fixture
+async def ready_outbox_jobs(verification_outbox_job):
+    factory, token_id, _ = verification_outbox_job
+    now = datetime(2000, 1, 1, tzinfo=UTC)
+
+    async with factory.begin() as session:
+        token = await session.get(EmailVerificationToken, token_id)
+        assert token is not None
+        owner_tokens = select(EmailVerificationToken.id).where(
+            EmailVerificationToken.user_id == token.user_id
+        )
+        job_ids = await session.scalars(
+            update(EmailVerificationOutbox)
+            .where(EmailVerificationOutbox.token_id.in_(owner_tokens))
+            .values(available_at=now)
+            .returning(EmailVerificationOutbox.id)
+        )
+        first_id, second_id = sorted(job_ids)
+
+    return factory, now, first_id, second_id
+
+
+async def test_claim_ready_skips_job_locked_by_another_session(ready_outbox_jobs) -> None:
+    factory, now, first_id, second_id = ready_outbox_jobs
+    reservation_for = timedelta(seconds=30)
+
+    async with factory.begin() as first_session:
+        first_repo = EmailVerificationOutboxRepository(first_session)
+        first_jobs = await first_repo.claim_ready(now=now, limit=1, reservation_for=reservation_for)
+        assert [job.id for job in first_jobs] == [first_id]
+
+        async with asyncio.timeout(3):
+            async with factory.begin() as second_session:
+                second_repo = EmailVerificationOutboxRepository(second_session)
+                second_jobs = await second_repo.claim_ready(
+                    now=now, limit=1, reservation_for=reservation_for
+                )
+                assert [job.id for job in second_jobs] == [second_id]
+
+
+async def test_claim_ready_persists_reservation_and_reclaims_on_expiry(ready_outbox_jobs) -> None:
+    factory, now, first_id, second_id = ready_outbox_jobs
+    reservation_for = timedelta(seconds=30)
+    expires_at = now + reservation_for
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        (job,) = await repository.claim_ready(now=now, limit=1, reservation_for=reservation_for)
+        assert job.id == first_id
+        reservation_id = job.reservation_id
+        assert reservation_id is not None
+
+    async with factory.begin() as session:
+        saved_job = await session.get(EmailVerificationOutbox, first_id)
+        assert saved_job is not None
+        assert saved_job.reservation_id == reservation_id
+        assert saved_job.reserved_until == expires_at
+        repository = EmailVerificationOutboxRepository(session)
+        jobs = await repository.claim_ready(
+            now=expires_at - timedelta(microseconds=1), limit=2, reservation_for=reservation_for
+        )
+        assert [job.id for job in jobs] == [second_id]
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        (job,) = await repository.claim_ready(
+            now=expires_at, limit=1, reservation_for=reservation_for
+        )
+        assert job.id == first_id
+        assert job.reservation_id is not None
+        assert job.reservation_id != reservation_id
+        assert job.reserved_until == expires_at + reservation_for
+
+
+async def test_claim_ready_checks_the_expiry_of_each_jobs_token(registration_db) -> None:
+    register, factory = registration_db
+    response = await register(registration_payload())
+    assert response.status_code == 201, response.text
+    user_id = UUID(response.json()["id"])
+    # The registration job is scheduled later than this fixed test clock.
+    now = datetime(2000, 1, 1, tzinfo=UTC)
+    token_expiries = (now - timedelta(microseconds=1), now, now + timedelta(microseconds=1))
+    job_ids = []
+
+    async with factory.begin() as session:
+        for position, expires_at in enumerate(token_expiries):
+            token = EmailVerificationToken(
+                id=uuid7(),
+                user_id=user_id,
+                token_hash=uuid4().hex + uuid4().hex,
+                expires_at=expires_at,
+            )
+            session.add(token)
+            await session.flush()
+            job = EmailVerificationOutbox(
+                id=uuid7(),
+                token_id=token.id,
+                encrypted_payload=b"test-ciphertext",
+                available_at=now - timedelta(seconds=len(token_expiries) - position),
+            )
+            session.add(job)
+            job_ids.append(job.id)
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        jobs = await repository.claim_ready(now=now, limit=1, reservation_for=timedelta(seconds=30))
+        assert [job.id for job in jobs] == [job_ids[-1]]
+
+    async with factory() as session:
+        for job_id in job_ids[:-1]:
+            job = await session.get(EmailVerificationOutbox, job_id)
+            assert job is not None
+            assert job.reservation_id is None
+            assert job.reserved_until is None
+
+
+async def test_mark_sent_persists_timestamp_and_clears_reservation(ready_outbox_jobs) -> None:
+    factory, now, job_id, _ = ready_outbox_jobs
+    sent_at = now + timedelta(seconds=1)
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        (job,) = await repository.claim_ready(
+            now=now, limit=1, reservation_for=timedelta(seconds=30)
+        )
+        reservation_id = job.reservation_id
+        assert reservation_id is not None
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        assert await repository.mark_sent(job_id=job_id, reservation_id=reservation_id, now=sent_at)
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        assert not await repository.mark_sent(
+            job_id=job_id, reservation_id=reservation_id, now=sent_at + timedelta(seconds=1)
+        )
+        saved_job = await session.get(EmailVerificationOutbox, job_id)
+        assert saved_job is not None
+        assert saved_job.sent_at == sent_at
+        assert saved_job.reservation_id is None
+        assert saved_job.reserved_until is None
+
+
+async def test_mark_sent_rejects_wrong_expired_and_superseded_reservations(
+    ready_outbox_jobs,
+) -> None:
+    factory, now, job_id, _ = ready_outbox_jobs
+    reservation_for = timedelta(seconds=30)
+    expires_at = now + reservation_for
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        (job,) = await repository.claim_ready(now=now, limit=1, reservation_for=reservation_for)
+        reservation_id = job.reservation_id
+        assert reservation_id is not None
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        assert not await repository.mark_sent(job_id=job_id, reservation_id=uuid7(), now=now)
+        assert not await repository.mark_sent(
+            job_id=job_id, reservation_id=reservation_id, now=expires_at
+        )
+        (reclaimed,) = await repository.claim_ready(
+            now=expires_at, limit=1, reservation_for=reservation_for
+        )
+        assert reclaimed.id == job_id
+        current_reservation_id = reclaimed.reservation_id
+        assert current_reservation_id is not None
+        assert current_reservation_id != reservation_id
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        assert not await repository.mark_sent(
+            job_id=job_id, reservation_id=reservation_id, now=expires_at
+        )
+        saved_job = await session.get(EmailVerificationOutbox, job_id)
+        assert saved_job is not None
+        assert saved_job.sent_at is None
+        assert saved_job.reservation_id == current_reservation_id
+        assert saved_job.reserved_until == expires_at + reservation_for
+
+
+async def test_schedule_retry_releases_job_until_retry_time(ready_outbox_jobs) -> None:
+    factory, now, job_id, other_job_id = ready_outbox_jobs
+    reservation_for = timedelta(seconds=30)
+    retry_at = now + timedelta(minutes=2)
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        (job,) = await repository.claim_ready(now=now, limit=1, reservation_for=reservation_for)
+        assert job.id == job_id
+        reservation_id = job.reservation_id
+        assert reservation_id is not None
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        assert await repository.schedule_retry(
+            job_id=job_id, reservation_id=reservation_id, now=now, retry_at=retry_at
+        )
+
+    async with factory.begin() as session:
+        saved_job = await session.get(EmailVerificationOutbox, job_id)
+        assert saved_job is not None
+        assert saved_job.attempts == 1
+        assert saved_job.available_at == retry_at
+        assert saved_job.sent_at is None
+        assert saved_job.reservation_id is None
+        assert saved_job.reserved_until is None
+        repository = EmailVerificationOutboxRepository(session)
+        jobs = await repository.claim_ready(
+            now=retry_at - timedelta(microseconds=1), limit=2, reservation_for=reservation_for
+        )
+        assert [job.id for job in jobs] == [other_job_id]
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        (job,) = await repository.claim_ready(
+            now=retry_at, limit=1, reservation_for=reservation_for
+        )
+        assert job.id == job_id
+        assert job.reservation_id is not None
+        assert job.reservation_id != reservation_id
+        assert job.attempts == 1
+
+
+async def test_schedule_retry_rejects_expired_and_superseded_reservations(
+    ready_outbox_jobs,
+) -> None:
+    factory, now, job_id, _ = ready_outbox_jobs
+    reservation_for = timedelta(seconds=30)
+    expires_at = now + reservation_for
+    retry_at = expires_at + timedelta(minutes=1)
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        (job,) = await repository.claim_ready(now=now, limit=1, reservation_for=reservation_for)
+        old_reservation_id = job.reservation_id
+        assert old_reservation_id is not None
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        assert not await repository.schedule_retry(
+            job_id=job_id, reservation_id=old_reservation_id, now=expires_at, retry_at=retry_at
+        )
+        (job,) = await repository.claim_ready(
+            now=expires_at, limit=1, reservation_for=reservation_for
+        )
+        assert job.id == job_id
+        current_reservation_id = job.reservation_id
+        assert current_reservation_id is not None
+        assert current_reservation_id != old_reservation_id
+
+    async with factory.begin() as session:
+        repository = EmailVerificationOutboxRepository(session)
+        assert not await repository.schedule_retry(
+            job_id=job_id, reservation_id=old_reservation_id, now=expires_at, retry_at=retry_at
+        )
+        saved_job = await session.get(EmailVerificationOutbox, job_id)
+        assert saved_job is not None
+        assert saved_job.attempts == 0
+        assert saved_job.available_at == now
+        assert saved_job.reservation_id == current_reservation_id
+        assert saved_job.reserved_until == expires_at + reservation_for
+
+
+@pytest.fixture
+async def registered_delivery_job(registration_db):
+    register, factory = registration_db
+    payload = registration_payload()
+    response = await register(payload)
+    assert response.status_code == 201, response.text
+    user_id = UUID(response.json()["id"])
+    claimed_at = datetime(2000, 1, 1, tzinfo=UTC)
+
+    async with factory.begin() as session:
+        token_query = select(EmailVerificationToken).where(
+            EmailVerificationToken.user_id == user_id
+        )
+        token = (await session.scalars(token_query)).one()
+        job_query = select(EmailVerificationOutbox).where(
+            EmailVerificationOutbox.token_id == token.id
+        )
+        job = (await session.scalars(job_query)).one()
+        job.available_at = claimed_at
+        job_id = job.id
+        token_hash = token.token_hash
+
+    return factory, payload["email"], job_id, token_hash, claimed_at
+
+
+async def test_delivery_sends_after_claim_commit_and_records_success(
+    registered_delivery_job, outbox_key
+) -> None:
+    factory, email, job_id, token_hash, claimed_at = registered_delivery_job
+    sent_at = claimed_at + timedelta(seconds=1)
+
+    async def check_committed_claim(*, recipient: str, token: str) -> None:
+        assert recipient == email
+        assert sha256(token.encode("utf-8")).hexdigest() == token_hash
+        async with factory() as session:
+            claimed_job = await session.get(EmailVerificationOutbox, job_id)
+            assert claimed_job is not None
+            assert claimed_job.reservation_id is not None
+            assert claimed_job.reserved_until is not None
+            assert claimed_job.reserved_until > claimed_at
+            assert claimed_job.sent_at is None
+
+    sender = create_autospec(VerificationEmailSender, instance=True)
+    sender.send_verification.side_effect = check_committed_claim
+    clock = iter((claimed_at, claimed_at, sent_at)).__next__
+    service = EmailVerificationDeliveryService(
+        factory, clock, EmailPayloadCipher(outbox_key), sender
+    )
+
+    assert await service.run_once()
+
+    sender.send_verification.assert_awaited_once()
+    async with factory() as session:
+        saved_job = await session.get(EmailVerificationOutbox, job_id)
+        assert saved_job is not None
+        assert saved_job.sent_at == sent_at
+        assert saved_job.reservation_id is None
+        assert saved_job.reserved_until is None
+
+
+async def test_delivery_retries_temporary_failure_only_when_due(
+    registered_delivery_job, outbox_key
+) -> None:
+    factory, email, job_id, token_hash, claimed_at = registered_delivery_job
+    failed_at = claimed_at + timedelta(seconds=1)
+    retry_at = failed_at + timedelta(seconds=15)
+    sent_at = retry_at + timedelta(seconds=1)
+    clock = iter(
+        (
+            claimed_at,
+            claimed_at,
+            failed_at,
+            retry_at - timedelta(microseconds=1),
+            retry_at,
+            retry_at,
+            sent_at,
+        )
+    )
+    sender = create_autospec(VerificationEmailSender, instance=True)
+    sender.send_verification.side_effect = [TemporaryEmailDeliveryError("try again"), None]
+    service = EmailVerificationDeliveryService(
+        factory, clock.__next__, EmailPayloadCipher(outbox_key), sender
+    )
+
+    assert not await service.run_once()
+
+    async with factory() as session:
+        job = await session.get(EmailVerificationOutbox, job_id)
+        assert job is not None
+        assert job.attempts == 1
+        assert job.available_at == retry_at
+        assert job.reservation_id is None
+        assert job.reserved_until is None
+        assert job.sent_at is None
+
+    assert not await service.run_once()
+    sender.send_verification.assert_awaited_once()
+
+    assert await service.run_once()
+    first_call, retry_call = sender.send_verification.await_args_list
+    assert first_call == retry_call
+    assert retry_call.kwargs["recipient"] == email
+    assert sha256(retry_call.kwargs["token"].encode("utf-8")).hexdigest() == token_hash
+
+    async with factory() as session:
+        job = await session.get(EmailVerificationOutbox, job_id)
+        assert job is not None
+        assert job.sent_at == sent_at
+        assert job.attempts == 1
+
+
+async def test_delivery_skips_token_that_expires_after_claim(
+    registered_delivery_job, outbox_key
+) -> None:
+    factory, _, job_id, _, claimed_at = registered_delivery_job
+    expires_at = claimed_at + timedelta(seconds=1)
+
+    async with factory.begin() as session:
+        job = await session.get(EmailVerificationOutbox, job_id)
+        assert job is not None
+        token = await session.get(EmailVerificationToken, job.token_id)
+        assert token is not None
+        token.expires_at = expires_at
+
+    sender = create_autospec(VerificationEmailSender, instance=True)
+    clock = iter((claimed_at, expires_at)).__next__
+    service = EmailVerificationDeliveryService(
+        factory, clock, EmailPayloadCipher(outbox_key), sender
+    )
+
+    assert not await service.run_once()
+
+    sender.send_verification.assert_not_awaited()
+    async with factory() as session:
+        job = await session.get(EmailVerificationOutbox, job_id)
+        assert job is not None
+        assert job.reservation_id is not None
+        assert job.sent_at is None
+
+
+async def test_delivery_skips_token_deleted_after_claim(
+    registered_delivery_job, outbox_key, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory, _, job_id, _, claimed_at = registered_delivery_job
+    original_get_expired = EmailVerificationTokenRepository.get_expired
+
+    async def read_after_delete(
+        repository: EmailVerificationTokenRepository, token_id: UUID
+    ) -> datetime | None:
+        async with factory.begin() as session:
+            job = await session.get(EmailVerificationOutbox, job_id)
+            assert job is not None
+            assert job.reservation_id is not None
+            await session.execute(
+                delete(EmailVerificationToken).where(EmailVerificationToken.id == token_id)
+            )
+        return await original_get_expired(repository, token_id)
+
+    monkeypatch.setattr(EmailVerificationTokenRepository, "get_expired", read_after_delete)
+    sender = create_autospec(VerificationEmailSender, instance=True)
+    service = EmailVerificationDeliveryService(
+        factory, lambda: claimed_at, EmailPayloadCipher(outbox_key), sender
+    )
+
+    assert not await service.run_once()
+
+    sender.send_verification.assert_not_awaited()
+    async with factory() as session:
+        assert await session.get(EmailVerificationOutbox, job_id) is None
+
+
 async def test_registration_commits_user_token_and_outbox_job(registration_db, outbox_key) -> None:
     register, factory = registration_db
     payload = registration_payload()
@@ -213,6 +657,8 @@ async def test_registration_commits_user_token_and_outbox_job(registration_db, o
         )
         job = (await session.scalars(job_query)).one()
         assert job.sent_at is None
+        assert job.reservation_id is None
+        assert job.reserved_until is None
         notice = EmailPayloadCipher(outbox_key).decrypt(job.encrypted_payload)
         assert notice.recipient == payload["email"]
         assert sha256(notice.token.encode("utf-8")).hexdigest() == saved_token.token_hash
