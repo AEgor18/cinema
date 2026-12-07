@@ -15,7 +15,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from app.core.email_payload import EmailPayloadCipher
-from app.exceptions import TemporaryEmailDeliveryError
+from app.exceptions import ConfirmReject, TemporaryEmailDeliveryError
 from app.main import app
 from app.models.email_verification_outbox import EmailVerificationOutbox
 from app.models.email_verification_token import EmailVerificationToken
@@ -23,6 +23,7 @@ from app.models.user import User, UserRole, UserStatus
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
 from app.repositories.user import UserRepository
+from app.services.email_confirmation import EmailConfirmationService
 from app.services.email_verification_delivery import (
     EmailVerificationDeliveryService,
     VerificationEmailSender,
@@ -143,6 +144,79 @@ async def test_activate_user_ignores_unknown_id(pending_user) -> None:
         assert user is not None
         assert user.status is UserStatus.PENDING
         assert user.email_verified_at is None
+
+
+@pytest.fixture
+async def email_confirmation_attempt(pending_user):
+    factory, user_id = pending_user
+    raw_token = uuid4().hex
+    async with factory.begin() as session:
+        token = await EmailVerificationTokenRepository(session).add_email_token(
+            EmailVerificationToken(
+                user_id=user_id,
+                token_hash=sha256(raw_token.encode("utf-8")).hexdigest(),
+                expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            )
+        )
+        token_id = token.id
+
+    async def confirm(raw_token: str) -> None:
+        async with factory.begin() as session:
+            await EmailConfirmationService(
+                UserRepository(session), EmailVerificationTokenRepository(session)
+            ).confirm(raw_token)
+
+    return factory, user_id, token_id, raw_token, confirm
+
+
+async def test_confirm_activates_user_and_consumes_token(email_confirmation_attempt) -> None:
+    factory, user_id, token_id, raw_token, confirm = email_confirmation_attempt
+
+    await confirm(raw_token)
+    with pytest.raises(ConfirmReject):
+        await confirm(raw_token)
+
+    async with factory() as session:
+        user = await session.get(User, user_id)
+        token = await session.get(EmailVerificationToken, token_id)
+        assert user is not None and token is not None
+        assert user.status is UserStatus.ACTIVE
+        assert user.email_verified_at is not None
+        assert user.email_verified_at == token.used_at
+
+
+async def test_confirm_unknown_token_keeps_user_pending(email_confirmation_attempt) -> None:
+    factory, user_id, token_id, _, confirm = email_confirmation_attempt
+
+    with pytest.raises(ConfirmReject):
+        await confirm(uuid4().hex)
+
+    async with factory() as session:
+        user = await session.get(User, user_id)
+        token = await session.get(EmailVerificationToken, token_id)
+        assert user is not None and token is not None
+        assert user.status is UserStatus.PENDING
+        assert user.email_verified_at is None
+        assert token.used_at is None
+
+
+async def test_confirm_rolls_back_token_when_user_is_suspended(email_confirmation_attempt) -> None:
+    factory, user_id, token_id, raw_token, confirm = email_confirmation_attempt
+    async with factory.begin() as session:
+        await session.execute(
+            update(User).where(User.id == user_id).values(status=UserStatus.SUSPENDED)
+        )
+
+    with pytest.raises(ConfirmReject):
+        await confirm(raw_token)
+
+    async with factory() as session:
+        user = await session.get(User, user_id)
+        token = await session.get(EmailVerificationToken, token_id)
+        assert user is not None and token is not None
+        assert user.status is UserStatus.SUSPENDED
+        assert user.email_verified_at is None
+        assert token.used_at is None
 
 
 @pytest.fixture

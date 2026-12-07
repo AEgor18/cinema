@@ -4,3 +4,7 @@ class UserAlreadyExists(Exception):
 
 class TemporaryEmailDeliveryError(Exception):
     pass
+
+
+class ConfirmReject(Exception):
+    pass
