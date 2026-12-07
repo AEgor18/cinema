@@ -9,6 +9,7 @@ from app.core.email_payload import EmailPayloadCipher
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
 from app.repositories.user import UserRepository
+from app.services.email_confirmation import EmailConfirmationService
 from app.services.email_verification_token import EmailVerificationTokenService
 from app.services.user import UserService
 
@@ -44,5 +45,15 @@ def get_user_service(
 ) -> UserService:
     return UserService(UserRepository(session), email_service)
 
+
+def get_email_confirmation_service(session: SessionDep) -> EmailConfirmationService:
+    return EmailConfirmationService(
+        UserRepository(session), EmailVerificationTokenRepository(session)
+    )
+
+
+EmailConfirmationServiceDep = Annotated[
+    EmailConfirmationService, Depends(get_email_confirmation_service)
+]
 
 UserServiceDep = Annotated[UserService, Depends(get_user_service)]

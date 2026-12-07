@@ -220,6 +220,109 @@ async def test_confirm_rolls_back_token_when_user_is_suspended(email_confirmatio
 
 
 @pytest.fixture
+async def email_confirmation_api(registration_db, outbox_key):
+    register, factory = registration_db
+    response = await register(registration_payload())
+    assert response.status_code == 201, response.text
+    user_id = UUID(response.json()["id"])
+
+    async with factory() as session:
+        stmt = (
+            select(EmailVerificationToken.id, EmailVerificationOutbox.encrypted_payload)
+            .join(EmailVerificationOutbox)
+            .where(EmailVerificationToken.user_id == user_id)
+        )
+        token_id, encrypted_payload = (await session.execute(stmt)).one()
+    raw_token = EmailPayloadCipher(outbox_key).decrypt(encrypted_payload).token
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as client:
+        yield client, factory, user_id, token_id, raw_token
+
+
+async def test_verify_email_accepts_json_and_rejects_reuse(email_confirmation_api) -> None:
+    client, factory, user_id, token_id, raw_token = email_confirmation_api
+    path = "/users/verify-email"
+
+    response = await client.post(path, json={"token": raw_token})
+    assert response.status_code == 204, response.text
+    assert response.content == b""
+
+    repeated = await client.post(path, json={"token": raw_token})
+    assert repeated.status_code == 400
+    assert repeated.json() == {"detail": "Invalid token"}
+
+    async with factory() as session:
+        user = await session.get(User, user_id)
+        token = await session.get(EmailVerificationToken, token_id)
+        assert user is not None and token is not None
+        assert user.status is UserStatus.ACTIVE
+        assert user.email_verified_at is not None
+        assert user.email_verified_at == token.used_at
+
+
+async def test_verify_email_rejects_token_in_query(email_confirmation_api) -> None:
+    client, factory, user_id, _, raw_token = email_confirmation_api
+
+    response = await client.post("/users/verify-email", params={"token": raw_token})
+    assert response.status_code == 422
+
+    async with factory() as session:
+        user = await session.get(User, user_id)
+        assert user is not None
+        assert user.status is UserStatus.PENDING
+
+
+async def test_verify_email_rejects_expired_token(email_confirmation_api) -> None:
+    client, factory, user_id, token_id, raw_token = email_confirmation_api
+    async with factory.begin() as session:
+        token = await session.get(EmailVerificationToken, token_id)
+        assert token is not None
+        token.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    response = await client.post("/users/verify-email", json={"token": raw_token})
+    assert response.status_code == 400
+
+    async with factory() as session:
+        user = await session.get(User, user_id)
+        token = await session.get(EmailVerificationToken, token_id)
+        assert user is not None and token is not None
+        assert user.status is UserStatus.PENDING
+        assert token.used_at is None
+
+
+async def test_verify_email_rolls_back_when_user_is_suspended(email_confirmation_api) -> None:
+    client, factory, user_id, token_id, raw_token = email_confirmation_api
+    async with factory.begin() as session:
+        user = await session.get(User, user_id)
+        assert user is not None
+        user.status = UserStatus.SUSPENDED
+
+    response = await client.post("/users/verify-email", json={"token": raw_token})
+    assert response.status_code == 400
+
+    async with factory() as session:
+        user = await session.get(User, user_id)
+        token = await session.get(EmailVerificationToken, token_id)
+        assert user is not None and token is not None
+        assert user.status is UserStatus.SUSPENDED
+        assert user.email_verified_at is None
+        assert token.used_at is None
+
+
+async def test_concurrent_verify_email_requests_have_one_success(email_confirmation_api) -> None:
+    client, _, _, _, raw_token = email_confirmation_api
+    async with asyncio.timeout(5):
+        responses = await asyncio.gather(
+            client.post("/users/verify-email", json={"token": raw_token}),
+            client.post("/users/verify-email", json={"token": raw_token}),
+        )
+
+    assert sorted(response.status_code for response in responses) == [204, 400]
+
+
+@pytest.fixture
 async def verification_outbox_job(registration_db):
     register, factory = registration_db
     response = await register(registration_payload())
