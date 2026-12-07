@@ -106,3 +106,29 @@ async def test_serve_emails_disposes_engine_when_cancelled(
     assert wired_sender is sender
     run_worker.assert_awaited_once()
     engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.anyio
+async def test_main_starts_worker_with_configured_smtp_sender(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CINEMA_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("CINEMA_SMTP_PORT", "587")
+    monkeypatch.setenv("CINEMA_SMTP_USERNAME", "sender@example.com")
+    monkeypatch.setenv("CINEMA_SMTP_PASSWORD", "test-app-password")
+    monkeypatch.setenv("CINEMA_MAIL_BASE_URL", "http://localhost:3005")
+    build_sender = Mock()
+    serve_emails = AsyncMock()
+    monkeypatch.setattr(email_verification, "SmtpEmailSender", build_sender)
+    monkeypatch.setattr(email_verification, "serve_emails", serve_emails)
+
+    await email_verification.main()
+
+    build_sender.assert_called_once_with(
+        host="smtp.example.com",
+        port=587,
+        username="sender@example.com",
+        password="test-app-password",
+        base_url="http://localhost:3005/",
+    )
+    serve_emails.assert_awaited_once_with(build_sender.return_value)
