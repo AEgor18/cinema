@@ -90,6 +90,62 @@ def registration_payload() -> dict[str, str]:
 
 
 @pytest.fixture
+async def pending_user(registration_db):
+    register, factory = registration_db
+    response = await register(registration_payload())
+    assert response.status_code == 201, response.text
+    return factory, UUID(response.json()["id"])
+
+
+async def test_activate_user_sets_active_status_and_verification_time(pending_user) -> None:
+    factory, user_id = pending_user
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+
+    async with factory.begin() as session:
+        assert await UserRepository(session).activate_user(user_id=user_id, now=now) is True
+
+    async with factory() as session:
+        user = await session.get(User, user_id)
+        assert user is not None
+        assert user.status is UserStatus.ACTIVE
+        assert user.email_verified_at == now
+
+
+@pytest.mark.parametrize("status", [UserStatus.ACTIVE, UserStatus.SUSPENDED])
+async def test_activate_user_preserves_non_pending_user(pending_user, status: UserStatus) -> None:
+    factory, user_id = pending_user
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+    verified_at = now - timedelta(days=1) if status is UserStatus.ACTIVE else None
+
+    async with factory.begin() as session:
+        user = await session.get(User, user_id)
+        assert user is not None
+        user.status = status
+        user.email_verified_at = verified_at
+
+    async with factory.begin() as session:
+        assert await UserRepository(session).activate_user(user_id=user_id, now=now) is False
+
+    async with factory() as session:
+        user = await session.get(User, user_id)
+        assert user is not None
+        assert user.status is status
+        assert user.email_verified_at == verified_at
+
+
+async def test_activate_user_ignores_unknown_id(pending_user) -> None:
+    factory, user_id = pending_user
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+
+    async with factory.begin() as session:
+        assert await UserRepository(session).activate_user(user_id=uuid7(), now=now) is False
+        user = await session.get(User, user_id)
+        assert user is not None
+        assert user.status is UserStatus.PENDING
+        assert user.email_verified_at is None
+
+
+@pytest.fixture
 async def verification_outbox_job(registration_db):
     register, factory = registration_db
     response = await register(registration_payload())
@@ -110,6 +166,102 @@ async def verification_outbox_job(registration_db):
         token_id, job_id = token.id, job.id
 
     return factory, token_id, job_id
+
+
+@pytest.fixture
+async def token_to_consume(verification_outbox_job):
+    factory, token_id, _ = verification_outbox_job
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+    async with factory.begin() as session:
+        token = await session.get(EmailVerificationToken, token_id)
+        assert token is not None
+        token.expires_at = now + timedelta(minutes=30)
+        user_id, token_hash = token.user_id, token.token_hash
+    return factory, token_id, user_id, token_hash, now
+
+
+async def test_consume_returns_user_id_and_only_works_once(token_to_consume) -> None:
+    factory, token_id, user_id, token_hash, now = token_to_consume
+    async with factory.begin() as session:
+        repository = EmailVerificationTokenRepository(session)
+        assert await repository.consume(token_hash=token_hash, now=now) == user_id
+
+    async with factory.begin() as session:
+        assert (
+            await EmailVerificationTokenRepository(session).consume(
+                token_hash=token_hash, now=now + timedelta(seconds=1)
+            )
+            is None
+        )
+        saved_token = await session.get(EmailVerificationToken, token_id)
+        assert saved_token is not None
+        assert saved_token.used_at == now
+
+
+@pytest.mark.parametrize("expiration_offset", [timedelta(0), -timedelta(seconds=1)])
+async def test_consume_rejects_expired_token(token_to_consume, expiration_offset) -> None:
+    factory, token_id, _, token_hash, now = token_to_consume
+    async with factory.begin() as session:
+        token = await session.get(EmailVerificationToken, token_id)
+        assert token is not None
+        token.expires_at = now + expiration_offset
+
+        assert (
+            await EmailVerificationTokenRepository(session).consume(token_hash=token_hash, now=now)
+            is None
+        )
+
+    async with factory() as session:
+        saved_token = await session.get(EmailVerificationToken, token_id)
+        assert saved_token is not None
+        assert saved_token.used_at is None
+
+
+async def test_consume_ignores_unknown_hash(token_to_consume) -> None:
+    factory, token_id, _, _, now = token_to_consume
+    async with factory.begin() as session:
+        assert (
+            await EmailVerificationTokenRepository(session).consume(
+                token_hash=sha256(b"unknown-token").hexdigest(), now=now
+            )
+            is None
+        )
+
+    async with factory() as session:
+        saved_token = await session.get(EmailVerificationToken, token_id)
+        assert saved_token is not None
+        assert saved_token.used_at is None
+
+
+async def test_consume_is_reverted_when_caller_rolls_back(token_to_consume) -> None:
+    factory, _, user_id, token_hash, now = token_to_consume
+    async with factory() as session:
+        repository = EmailVerificationTokenRepository(session)
+        assert await repository.consume(token_hash=token_hash, now=now) == user_id
+        await session.rollback()
+
+    async with factory.begin() as session:
+        repository = EmailVerificationTokenRepository(session)
+        assert await repository.consume(token_hash=token_hash, now=now) == user_id
+
+
+async def test_concurrent_consume_has_one_winner(token_to_consume) -> None:
+    factory, _, user_id, token_hash, now = token_to_consume
+    start = asyncio.Barrier(2)
+
+    async def consume() -> UUID | None:
+        async with factory.begin() as session:
+            await session.connection()
+            await start.wait()
+            return await EmailVerificationTokenRepository(session).consume(
+                token_hash=token_hash, now=now
+            )
+
+    async with asyncio.timeout(5):
+        results = await asyncio.gather(consume(), consume())
+
+    assert results.count(user_id) == 1
+    assert results.count(None) == 1
 
 
 async def test_outbox_rejects_second_job_for_same_token(verification_outbox_job) -> None:
