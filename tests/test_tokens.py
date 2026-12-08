@@ -1,10 +1,12 @@
+import re
+from base64 import urlsafe_b64decode
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import jwt
 import pytest
 
-from app.core.tokens import create_token, verify_token
+from app.core.tokens import create_token, generate_token, hash_token, verify_token
 
 KEY = "test-only-key-at-least-thirty-two-bytes-long"
 OTHER_KEY = "another-test-key-at-least-thirty-two-bytes-long"
@@ -75,3 +77,14 @@ def test_verify_token_rejects_unexpected_algorithm() -> None:
 
     with pytest.raises(jwt.InvalidAlgorithmError):
         verify_token(token, "z" * 48)
+
+
+def test_generate_refresh_token_encodes_32_bytes_as_url_safe_text() -> None:
+    token = generate_token()
+
+    assert re.fullmatch(r"[A-Za-z0-9_-]+", token)
+    assert len(urlsafe_b64decode(token + "=" * (-len(token) % 4))) == 32
+
+
+def test_hash_refresh_token_returns_sha256_hex() -> None:
+    assert hash_token("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

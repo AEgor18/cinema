@@ -1,4 +1,6 @@
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from secrets import token_urlsafe
 from uuid import UUID
 
 import jwt
@@ -20,3 +22,11 @@ def verify_token(token: str, key: str) -> UUID:
     )
 
     return UUID(payload["sub"])
+
+
+def generate_token() -> str:
+    return token_urlsafe(32)
+
+
+def hash_token(token: str) -> str:
+    return sha256(token.encode("utf-8")).hexdigest()
