@@ -272,6 +272,68 @@ async def test_login_rejection_does_not_create_session(pending_user, activate: b
         assert await session.scalar(session_query) is None
 
 
+@pytest.fixture
+async def login_api(pending_user, monkeypatch: pytest.MonkeyPatch):
+    factory, user_id = pending_user
+    monkeypatch.setenv("CINEMA_JWT_SIGNING_KEY", SIGNING_KEY)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as client:
+        yield client, factory, user_id
+
+
+@pytest.mark.parametrize("identifier", ["email", "username"])
+async def test_login_http_returns_verified_token_pair(login_api, identifier: str) -> None:
+    client, factory, user_id = login_api
+    async with factory.begin() as session:
+        assert await UserRepository(session).activate_user(user_id=user_id, now=datetime.now(UTC))
+        user = await session.get(User, user_id)
+        assert user is not None
+        payload = {identifier: getattr(user, identifier), "password": PASSWORD}
+
+    response = await client.post("/auth/login", json=payload)
+
+    assert response.status_code == 201, response.text
+    tokens = response.json()
+    assert set(tokens) == {"access_token", "refresh_token"}
+    assert verify_token(tokens["access_token"], SIGNING_KEY) == user_id
+
+    async with factory() as session:
+        statement = (
+            select(RefreshToken.token_hash)
+            .join(AuthSession, AuthSession.id == RefreshToken.session_id)
+            .where(AuthSession.user_id == user_id)
+        )
+        stored_hash = await session.scalar(statement)
+    assert stored_hash == sha256(tokens["refresh_token"].encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize("failure", ["unknown-email", "wrong-password", "pending", "suspended"])
+async def test_login_http_rejects_credentials_without_creating_session(
+    login_api, failure: str
+) -> None:
+    client, factory, user_id = login_api
+    async with factory.begin() as session:
+        user = await session.get(User, user_id)
+        assert user is not None
+        if failure == "wrong-password":
+            user.status = UserStatus.ACTIVE
+            user.email_verified_at = datetime.now(UTC)
+        if failure == "suspended":
+            user.status = UserStatus.SUSPENDED
+        email = f"{uuid4().hex}@example.com" if failure == "unknown-email" else user.email
+    password = "wrong-test-password" if failure == "wrong-password" else PASSWORD
+
+    response = await client.post("/auth/login", json={"email": email, "password": password})
+
+    assert response.status_code == 401, response.text
+    assert response.json() == {"detail": "Invalid credentials"}
+    async with factory() as session:
+        statement = select(AuthSession.id).where(AuthSession.user_id == user_id)
+        assert await session.scalar(statement) is None
+
+
 async def test_activate_user_sets_active_status_and_verification_time(pending_user) -> None:
     factory, user_id = pending_user
     now = datetime(2030, 1, 1, tzinfo=UTC)
