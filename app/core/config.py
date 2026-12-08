@@ -49,6 +49,22 @@ class SmtpEmailSettings(BaseSettings):
     mail_base_url: HttpUrl
 
 
+class AuthSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="CINEMA_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    jwt_signing_key: SecretStr = Field(min_length=32)
+
+
+def get_auth_settings() -> AuthSettings:
+    return AuthSettings()  # type: ignore[call-arg]
+
+
 def get_smtp_settings() -> SmtpEmailSettings:
     return SmtpEmailSettings()  # type: ignore[call-arg]
 

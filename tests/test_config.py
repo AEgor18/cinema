@@ -5,9 +5,11 @@ from cryptography.fernet import Fernet
 from pydantic import ValidationError
 
 from app.core.config import (
+    AuthSettings,
     EmailOutboxSettings,
     Settings,
     SmtpEmailSettings,
+    get_auth_settings,
     get_email_outbox_settings,
     get_smtp_settings,
 )
@@ -132,3 +134,35 @@ def test_smtp_settings_reject_invalid_values(
 
     (error,) = exc_info.value.errors(include_input=False)
     assert error["loc"] == (field,)
+
+
+def test_auth_settings_load_secret_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = "test-only-key-at-least-thirty-two-bytes-long"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CINEMA_JWT_SIGNING_KEY", key)
+
+    settings = get_auth_settings()
+
+    assert settings.jwt_signing_key.get_secret_value() == key
+    assert key not in repr(settings)
+
+
+def test_auth_settings_require_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CINEMA_JWT_SIGNING_KEY", raising=False)
+
+    with pytest.raises(ValidationError) as error:
+        AuthSettings(_env_file=None)
+
+    assert error.value.errors(include_input=False)[0]["type"] == "missing"
+
+
+@pytest.mark.parametrize("key", ["", "x" * 31])
+def test_auth_settings_reject_short_key(key: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CINEMA_JWT_SIGNING_KEY", key)
+
+    with pytest.raises(ValidationError) as error:
+        AuthSettings(_env_file=None)
+
+    issue = error.value.errors(include_input=False)[0]
+    assert issue["loc"] == ("jwt_signing_key",)
+    assert issue["type"] == "too_short"
