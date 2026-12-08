@@ -17,8 +17,10 @@ from sqlalchemy.exc import IntegrityError
 from app.core.email_payload import EmailPayloadCipher
 from app.exceptions import ConfirmReject, TemporaryEmailDeliveryError
 from app.main import app
+from app.models.auth_session import AuthSession
 from app.models.email_verification_outbox import EmailVerificationOutbox
 from app.models.email_verification_token import EmailVerificationToken
+from app.models.refresh_token import RefreshToken
 from app.models.user import User, UserRole, UserStatus
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
@@ -96,6 +98,68 @@ async def pending_user(registration_db):
     response = await register(registration_payload())
     assert response.status_code == 201, response.text
     return factory, UUID(response.json()["id"])
+
+
+@pytest.fixture
+async def stored_refresh_token(pending_user):
+    factory, user_id = pending_user
+    token_hash = sha256(uuid4().bytes).hexdigest()
+    expires_at = datetime.now(UTC) + timedelta(days=30)
+
+    async with factory.begin() as session:
+        auth_session = AuthSession(user_id=user_id, expires_at=expires_at)
+        session.add(auth_session)
+        await session.flush()
+        token = RefreshToken(session_id=auth_session.id, token_hash=token_hash)
+        session.add(token)
+        await session.flush()
+        session_id, token_id = auth_session.id, token.id
+
+    return factory, user_id, session_id, token_id, token_hash
+
+
+async def test_new_refresh_token_and_session_are_unused(stored_refresh_token) -> None:
+    factory, _, session_id, token_id, _ = stored_refresh_token
+    async with factory() as session:
+        auth_session = await session.get(AuthSession, session_id)
+        token = await session.get(RefreshToken, token_id)
+        assert auth_session is not None and token is not None
+        assert auth_session.revoked_at is None
+        assert token.used_at is None
+
+
+async def test_refresh_token_hash_is_unique_across_sessions(stored_refresh_token) -> None:
+    factory, user_id, _, _, token_hash = stored_refresh_token
+
+    with pytest.raises(IntegrityError) as error:
+        async with factory.begin() as session:
+            another_session = AuthSession(
+                user_id=user_id, expires_at=datetime.now(UTC) + timedelta(days=30)
+            )
+            session.add(another_session)
+            await session.flush()
+            session.add(RefreshToken(session_id=another_session.id, token_hash=token_hash))
+            await session.flush()
+
+    assert isinstance(error.value.driver_exception, UniqueViolationError)
+
+
+@pytest.mark.parametrize("delete_owner", [False, True], ids=["session", "user"])
+async def test_refresh_token_is_deleted_with_its_session_or_owner(
+    stored_refresh_token, delete_owner: bool
+) -> None:
+    factory, user_id, session_id, token_id, _ = stored_refresh_token
+    async with factory.begin() as session:
+        stmt = (
+            delete(User).where(User.id == user_id)
+            if delete_owner
+            else delete(AuthSession).where(AuthSession.id == session_id)
+        )
+        await session.execute(stmt)
+
+    async with factory() as session:
+        assert await session.get(AuthSession, session_id) is None
+        assert await session.get(RefreshToken, token_id) is None
 
 
 async def test_activate_user_sets_active_status_and_verification_time(pending_user) -> None:
