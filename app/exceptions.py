@@ -8,3 +8,7 @@ class TemporaryEmailDeliveryError(Exception):
 
 class ConfirmReject(Exception):
     pass
+
+
+class InvalidCredentials(Exception):
+    pass
