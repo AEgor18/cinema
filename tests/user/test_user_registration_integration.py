@@ -13,9 +13,11 @@ from pwdlib import PasswordHash
 from sqlalchemy import delete, select, tuple_, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.email_payload import EmailPayloadCipher
-from app.exceptions import ConfirmReject, TemporaryEmailDeliveryError
+from app.core.tokens import verify_token
+from app.exceptions import ConfirmReject, InvalidCredentials, TemporaryEmailDeliveryError
 from app.main import app
 from app.models.auth_session import AuthSession
 from app.models.email_verification_outbox import EmailVerificationOutbox
@@ -26,6 +28,7 @@ from app.repositories.auth_session import AuthSessionRepository
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
 from app.repositories.user import UserRepository
+from app.schemas.user import LoginRequest
 from app.services import auth_session as auth_session_module
 from app.services.auth_session import AuthSessionService
 from app.services.email_confirmation import EmailConfirmationService
@@ -33,10 +36,13 @@ from app.services.email_verification_delivery import (
     EmailVerificationDeliveryService,
     VerificationEmailSender,
 )
+from app.services.email_verification_token import EmailVerificationTokenService
+from app.services.user import UserService
 
 pytestmark = pytest.mark.anyio
 
 PASSWORD = "integration-test-password"
+SIGNING_KEY = "integration-test-key-at-least-thirty-two-bytes"
 
 
 @pytest.fixture
@@ -173,11 +179,18 @@ async def test_refresh_token_is_deleted_with_its_session_or_owner(
         assert await session.get(RefreshToken, token_id) is None
 
 
+def make_auth_session_service(session: AsyncSession) -> AuthSessionService:
+    user_service = UserService(
+        UserRepository(session), create_autospec(EmailVerificationTokenService, instance=True)
+    )
+    return AuthSessionService(AuthSessionRepository(session), user_service, SIGNING_KEY)
+
+
 async def test_issue_refresh_session_stores_only_hash_and_30_day_expiry(pending_user) -> None:
     factory, user_id = pending_user
     before = datetime.now(UTC)
     async with factory.begin() as session:
-        raw_token = await AuthSessionService(AuthSessionRepository(session)).issue(user_id)
+        raw_token = await make_auth_session_service(session).issue(user_id)
     after = datetime.now(UTC)
 
     async with factory() as session:
@@ -200,11 +213,11 @@ async def test_issue_refresh_session_rolls_back_if_token_hash_conflicts(
     factory, user_id = pending_user
     monkeypatch.setattr(auth_session_module, "generate_token", lambda: "duplicate-test-token")
     async with factory.begin() as session:
-        await AuthSessionService(AuthSessionRepository(session)).issue(user_id)
+        await make_auth_session_service(session).issue(user_id)
 
     with pytest.raises(IntegrityError) as error:
         async with factory.begin() as session:
-            await AuthSessionService(AuthSessionRepository(session)).issue(user_id)
+            await make_auth_session_service(session).issue(user_id)
 
     assert isinstance(error.value.driver_exception, UniqueViolationError)
     async with factory() as session:
@@ -214,6 +227,49 @@ async def test_issue_refresh_session_rolls_back_if_token_hash_conflicts(
         token_query = select(RefreshToken).where(RefreshToken.session_id == auth_session.id)
         token = (await session.scalars(token_query)).one()
         assert token.used_at is None
+
+
+async def test_login_returns_access_jwt_and_matching_refresh_token(pending_user) -> None:
+    factory, user_id = pending_user
+    async with factory.begin() as session:
+        assert await UserRepository(session).activate_user(user_id=user_id, now=datetime.now(UTC))
+        user = await session.get(User, user_id)
+        assert user is not None
+        request = LoginRequest(username=user.username, password=PASSWORD)
+        tokens = await make_auth_session_service(session).login(request)
+
+    assert verify_token(tokens.access_token, SIGNING_KEY) == user_id
+
+    async with factory() as session:
+        token_query = (
+            select(RefreshToken)
+            .join(AuthSession, AuthSession.id == RefreshToken.session_id)
+            .where(AuthSession.user_id == user_id)
+        )
+        token = (await session.scalars(token_query)).one()
+        assert token.token_hash == sha256(tokens.refresh_token.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize("activate", [False, True], ids=["pending", "wrong-password"])
+async def test_login_rejection_does_not_create_session(pending_user, activate: bool) -> None:
+    factory, user_id = pending_user
+    async with factory.begin() as session:
+        if activate:
+            assert await UserRepository(session).activate_user(
+                user_id=user_id, now=datetime.now(UTC)
+            )
+        user = await session.get(User, user_id)
+        assert user is not None
+        password = "incorrect-test-password" if activate else PASSWORD
+        request = LoginRequest(email=user.email, password=password)
+
+    with pytest.raises(InvalidCredentials):
+        async with factory.begin() as session:
+            await make_auth_session_service(session).login(request)
+
+    async with factory() as session:
+        session_query = select(AuthSession.id).where(AuthSession.user_id == user_id)
+        assert await session.scalar(session_query) is None
 
 
 async def test_activate_user_sets_active_status_and_verification_time(pending_user) -> None:
