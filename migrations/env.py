@@ -8,6 +8,8 @@ from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
 from app.core.db import Base
+from app.models.email_verification_outbox import EmailVerificationOutbox  # noqa: F401
+from app.models.email_verification_token import EmailVerificationToken  # noqa: F401
 from app.models.user import User  # noqa: F401
 
 if context.config.config_file_name is not None:

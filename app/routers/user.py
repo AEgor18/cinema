@@ -1,7 +1,8 @@
 from fastapi import APIRouter, HTTPException, status
 
-from app.dependencies import UserServiceDep
-from app.exceptions import UserAlreadyExists
+from app.dependencies import EmailConfirmationServiceDep, UserServiceDep
+from app.exceptions import ConfirmReject, UserAlreadyExists
+from app.schemas.token import ConfirmEmail
 from app.schemas.user import UserCreate, UserRead
 
 router = APIRouter(prefix="/users", tags=["User"])
@@ -14,4 +15,14 @@ async def register(user_service: UserServiceDep, data: UserCreate):
     except UserAlreadyExists as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Email ou username is already taken"
+        ) from exc
+
+
+@router.post("/verify-email", status_code=status.HTTP_204_NO_CONTENT)
+async def confirm_email(email_confirm_service: EmailConfirmationServiceDep, data: ConfirmEmail):
+    try:
+        await email_confirm_service.confirm(data.token)
+    except ConfirmReject as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid token"
         ) from exc
