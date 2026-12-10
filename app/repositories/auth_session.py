@@ -1,3 +1,6 @@
+from uuid import UUID
+
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth_session import AuthSession
@@ -19,3 +22,19 @@ class AuthSessionRepository:
         await self._session.flush()
 
         return refresh_token
+
+    async def get_session_id_by_token_hash(self, token_hash: str) -> UUID | None:
+        stmt = select(RefreshToken.session_id).where(RefreshToken.token_hash == token_hash)
+        return await self._session.scalar(stmt)
+
+    async def get_session_for_update(self, session_id: UUID) -> AuthSession | None:
+        stmt = select(AuthSession).where(AuthSession.id == session_id).with_for_update()
+        result = await self._session.scalar(stmt)
+
+        return result
+
+    async def get_refresh_token(self, token_hash: str) -> RefreshToken | None:
+        stmt = select(RefreshToken).where(RefreshToken.token_hash == token_hash)
+        result = await self._session.scalar(stmt)
+
+        return result

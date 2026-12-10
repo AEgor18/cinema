@@ -10,7 +10,7 @@ from asyncpg import UniqueViolationError
 from cryptography.fernet import Fernet
 from httpx2 import ASGITransport, AsyncClient
 from pwdlib import PasswordHash
-from sqlalchemy import delete, select, tuple_, update
+from sqlalchemy import delete, func, select, tuple_, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -138,6 +138,68 @@ async def test_new_refresh_token_and_session_are_unused(stored_refresh_token) ->
         assert token.used_at is None
 
 
+async def test_auth_session_lock_serializes_refresh_requests(stored_refresh_token) -> None:
+    factory, _, session_id, token_id, token_hash = stored_refresh_token
+    used_at = datetime.now(UTC)
+    second_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def read_after_lock() -> datetime | None:
+        async with factory.begin() as session:
+            repository = AuthSessionRepository(session)
+            assert await repository.get_session_id_by_token_hash(token_hash) == session_id
+            second_pid.set_result(await session.scalar(select(func.pg_backend_pid())))
+            assert await repository.get_session_for_update(session_id) is not None
+            token = await repository.get_refresh_token(token_hash)
+            assert token is not None
+            assert token.id == token_id
+            return token.used_at
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with factory.begin() as session:
+            repository = AuthSessionRepository(session)
+            assert await repository.get_session_for_update(session_id) is not None
+            token = await session.get(RefreshToken, token_id)
+            assert token is not None
+            token.used_at = used_at
+            await session.flush()
+
+            read_task = tasks.create_task(read_after_lock())
+            pid = await second_pid
+            blockers = select(func.pg_blocking_pids(pid))
+            # PostgreSQL doesn't signal lock waits via an asyncio event.
+            while not await session.scalar(blockers):  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+
+    assert read_task.result() == used_at
+
+
+async def test_refresh_lookup_distinguishes_token_generations(stored_refresh_token) -> None:
+    factory, _, session_id, old_token_id, old_hash = stored_refresh_token
+    used_at = datetime.now(UTC)
+    new_hash = sha256(uuid4().bytes).hexdigest()
+    unknown_hash = sha256(b"unknown-refresh-token").hexdigest()
+
+    async with factory.begin() as session:
+        old_token = await session.get(RefreshToken, old_token_id)
+        assert old_token is not None
+        old_token.used_at = used_at
+        new_token = RefreshToken(session_id=session_id, token_hash=new_hash)
+        session.add(new_token)
+        await session.flush()
+        new_token_id = new_token.id
+
+    async with factory.begin() as session:
+        repository = AuthSessionRepository(session)
+        assert await repository.get_session_for_update(session_id) is not None
+        old_token = await repository.get_refresh_token(old_hash)
+        new_token = await repository.get_refresh_token(new_hash)
+        assert old_token is not None and old_token.id == old_token_id
+        assert old_token.used_at == used_at
+        assert new_token is not None and new_token.id == new_token_id
+        assert new_token.used_at is None
+        assert await repository.get_refresh_token(unknown_hash) is None
+
+
 async def test_duplicate_refresh_token_hash_rolls_back_new_session(stored_refresh_token) -> None:
     factory, user_id, _, _, token_hash = stored_refresh_token
     another_session_id = uuid7()
@@ -229,6 +291,54 @@ async def test_issue_refresh_session_rolls_back_if_token_hash_conflicts(
         assert token.used_at is None
 
 
+async def test_rotation_rolls_back_old_token_usage_if_replacement_conflicts(
+    pending_user, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory, user_id = pending_user
+    async with factory.begin() as session:
+        assert await UserRepository(session).activate_user(user_id=user_id, now=datetime.now(UTC))
+        raw_token = await make_auth_session_service(session).issue(user_id)
+
+    monkeypatch.setattr(auth_session_module, "generate_token", lambda: raw_token)
+    with pytest.raises(IntegrityError) as error:
+        async with factory.begin() as session:
+            await make_auth_session_service(session).refresh(raw_token)
+
+    assert isinstance(error.value.driver_exception, UniqueViolationError)
+    async with factory() as session:
+        token = await AuthSessionRepository(session).get_refresh_token(
+            sha256(raw_token.encode("utf-8")).hexdigest()
+        )
+        assert token is not None
+        assert token.used_at is None
+
+
+async def test_refresh_replay_persists_revocation_and_rejects_replacement(pending_user) -> None:
+    factory, user_id = pending_user
+    async with factory.begin() as session:
+        assert await UserRepository(session).activate_user(user_id=user_id, now=datetime.now(UTC))
+        original_token = await make_auth_session_service(session).issue(user_id)
+
+    async with factory.begin() as session:
+        replacement = await make_auth_session_service(session).refresh(original_token)
+        assert replacement is not None
+
+    async with factory.begin() as session:
+        assert await make_auth_session_service(session).refresh(original_token) is None
+
+    async with factory() as session:
+        original_hash = sha256(original_token.encode("utf-8")).hexdigest()
+        original_record = await AuthSessionRepository(session).get_refresh_token(original_hash)
+        assert original_record is not None
+        auth_session = await session.get(AuthSession, original_record.session_id)
+        assert auth_session is not None
+        assert auth_session.revoked_at is not None
+
+    with pytest.raises(InvalidCredentials):
+        async with factory.begin() as session:
+            await make_auth_session_service(session).refresh(replacement.refresh_token)
+
+
 async def test_login_returns_access_jwt_and_matching_refresh_token(pending_user) -> None:
     factory, user_id = pending_user
     async with factory.begin() as session:
@@ -294,7 +404,7 @@ async def test_login_http_returns_verified_token_pair(login_api, identifier: str
 
     response = await client.post("/auth/login", json=payload)
 
-    assert response.status_code == 201, response.text
+    assert response.status_code == 200, response.text
     tokens = response.json()
     assert set(tokens) == {"access_token", "refresh_token"}
     assert verify_token(tokens["access_token"], SIGNING_KEY) == user_id
@@ -307,6 +417,29 @@ async def test_login_http_returns_verified_token_pair(login_api, identifier: str
         )
         stored_hash = await session.scalar(statement)
     assert stored_hash == sha256(tokens["refresh_token"].encode("utf-8")).hexdigest()
+
+
+async def test_refresh_http_commits_session_revocation_before_returning_401(login_api) -> None:
+    client, factory, user_id = login_api
+    async with factory.begin() as session:
+        assert await UserRepository(session).activate_user(user_id=user_id, now=datetime.now(UTC))
+        raw_token = await make_auth_session_service(session).issue(user_id)
+
+    payload = {"refresh_token": raw_token}
+    rotated = await client.post("/auth/refresh", json=payload)
+    assert rotated.status_code == 200, rotated.text
+    new_token = rotated.json()["refresh_token"]
+
+    replayed = await client.post("/auth/refresh", json=payload)
+    assert replayed.status_code == 401, replayed.text
+
+    async with factory() as session:
+        query = select(AuthSession).where(AuthSession.user_id == user_id)
+        auth_session = (await session.scalars(query)).one()
+        assert auth_session.revoked_at is not None
+
+    denied = await client.post("/auth/refresh", json={"refresh_token": new_token})
+    assert denied.status_code == 401, denied.text
 
 
 @pytest.mark.parametrize("failure", ["unknown-email", "wrong-password", "pending", "suspended"])

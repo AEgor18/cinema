@@ -8,7 +8,7 @@ from fastapi.routing import APIRoute
 
 from app.dependencies import AuthSessionServiceDep
 from app.exceptions import InvalidCredentials
-from app.schemas.token import GrantTokens
+from app.schemas.token import GrantTokens, RefreshToken
 from app.schemas.user import LoginRequest
 
 
@@ -35,7 +35,7 @@ class AuthRoute(APIRoute):
 router = APIRouter(prefix="/auth", tags=["Auth"], route_class=AuthRoute)
 
 
-@router.post("/login", response_model=GrantTokens, status_code=status.HTTP_201_CREATED)
+@router.post("/login", response_model=GrantTokens, status_code=status.HTTP_200_OK)
 async def login(auth_session_service: AuthSessionServiceDep, data: LoginRequest):
     try:
         return await auth_session_service.login(data)
@@ -43,3 +43,20 @@ async def login(auth_session_service: AuthSessionServiceDep, data: LoginRequest)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
         ) from exc
+
+
+@router.post("/refresh", response_model=GrantTokens, status_code=status.HTTP_200_OK)
+async def refresh(auth_session_service: AuthSessionServiceDep, data: RefreshToken):
+    try:
+        result = await auth_session_service.refresh(data.refresh_token.get_secret_value())
+    except InvalidCredentials as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
+        ) from exc
+
+    if result is None:
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED, content={"detail": "Invalid credentials"}
+        )
+
+    return result

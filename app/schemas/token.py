@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 
 class ConfirmEmail(BaseModel):
@@ -8,3 +8,7 @@ class ConfirmEmail(BaseModel):
 class GrantTokens(BaseModel):
     access_token: str
     refresh_token: str
+
+
+class RefreshToken(BaseModel):
+    refresh_token: SecretStr
