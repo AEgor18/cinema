@@ -1,14 +1,17 @@
 import os
 from collections.abc import AsyncIterator
+from uuid import uuid4, uuid7
 
 import pytest
 from asyncpg import CheckViolationError, NotNullViolationError
+from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import make_engine, make_session_factory
 from app.models.film import Film
+from app.repositories.films import FilmRepository
 
 pytestmark = pytest.mark.anyio
 
@@ -88,3 +91,60 @@ async def test_film_database_rejects_invalid_values(
         await film_session.flush()
 
     assert isinstance(error.value.driver_exception, expected_error)
+
+
+async def test_get_film_by_id_finds_archived_record_and_handles_missing(
+    film_session: AsyncSession,
+) -> None:
+    film = Film(
+        title="Archived Test Film",
+        duration_minutes=100,
+        minimum_age=0,
+        poster_object_key="film-posters/archived.webp",
+        is_active=False,
+    )
+    film_session.add(film)
+    await film_session.flush()
+
+    repository = FilmRepository(film_session)
+    assert await repository.get_by_id(film.id) is film
+    assert await repository.get_by_id(uuid4()) is None
+
+
+async def test_film_catalog_paginates_active_rows_by_title_and_id(
+    film_session: AsyncSession,
+) -> None:
+    title_prefix = f"Test catalog {uuid4().hex}"
+    first_id, second_id = sorted((uuid7(), uuid7()))
+    third_id = uuid7()
+    rows = [
+        (third_id, f"{title_prefix} B", True),
+        (second_id, f"{title_prefix} A", True),
+        (uuid7(), f"{title_prefix} A", False),
+        (first_id, f"{title_prefix} A", True),
+    ]
+    film_session.add_all(
+        Film(
+            id=film_id,
+            title=title,
+            duration_minutes=90,
+            minimum_age=0,
+            poster_object_key=f"film-posters/{film_id}.webp",
+            is_active=active,
+        )
+        for film_id, title, active in rows
+    )
+    await film_session.flush()
+    preceding = await film_session.scalar(
+        select(func.count())
+        .select_from(Film)
+        .where(Film.is_active.is_(True), Film.title < f"{title_prefix} A")
+    )
+    assert preceding is not None
+
+    repository = FilmRepository(film_session)
+    first_page = await repository.list_active(limit=2, offset=preceding)
+    second_page = await repository.list_active(limit=1, offset=preceding + 2)
+
+    assert [film.id for film in first_page] == [first_id, second_id]
+    assert [film.id for film in second_page] == [third_id]
