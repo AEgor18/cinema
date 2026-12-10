@@ -11,6 +11,7 @@ from app.core.db import Base
 from app.models.auth_session import AuthSession  # noqa: F401
 from app.models.email_verification_outbox import EmailVerificationOutbox  # noqa: F401
 from app.models.email_verification_token import EmailVerificationToken  # noqa: F401
+from app.models.film import Film  # noqa: F401
 from app.models.refresh_token import RefreshToken  # noqa: F401
 from app.models.user import User  # noqa: F401
 
