@@ -1,14 +1,20 @@
 from collections.abc import AsyncIterator
 from typing import Annotated
 
-from fastapi import Depends, Request
+import jwt
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_email_outbox_settings
+from app.core.config import get_auth_settings, get_email_outbox_settings
 from app.core.email_payload import EmailPayloadCipher
+from app.core.tokens import verify_token
+from app.models.user import User, UserStatus
+from app.repositories.auth_session import AuthSessionRepository
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
 from app.repositories.user import UserRepository
+from app.services.auth_session import AuthSessionService
 from app.services.email_confirmation import EmailConfirmationService
 from app.services.email_verification_token import EmailVerificationTokenService
 from app.services.user import UserService
@@ -52,8 +58,60 @@ def get_email_confirmation_service(session: SessionDep) -> EmailConfirmationServ
     )
 
 
+UserServiceDep = Annotated[UserService, Depends(get_user_service)]
+
+
+def get_auth_session_service(
+    session: SessionDep, user_service: UserServiceDep
+) -> AuthSessionService:
+    auth_session_settings = get_auth_settings()
+
+    return AuthSessionService(
+        AuthSessionRepository(session),
+        user_service,
+        auth_session_settings.jwt_signing_key.get_secret_value(),
+    )
+
+
+AuthSessionServiceDep = Annotated[AuthSessionService, Depends(get_auth_session_service)]
+
+
 EmailConfirmationServiceDep = Annotated[
     EmailConfirmationService, Depends(get_email_confirmation_service)
 ]
 
-UserServiceDep = Annotated[UserService, Depends(get_user_service)]
+bearer = HTTPBearer(auto_error=False)
+BearerDep = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
+
+
+def unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def get_current_user(credentials: BearerDep, session: SessionDep) -> User:
+    if credentials is None:
+        raise unauthorized()
+
+    auth_session_settings = get_auth_settings()
+
+    try:
+        user_id = verify_token(
+            credentials.credentials, auth_session_settings.jwt_signing_key.get_secret_value()
+        )
+    except (ValueError, jwt.InvalidTokenError) as exc:
+        raise unauthorized() from exc
+
+    user_repository = UserRepository(session)
+    user = await user_repository.get_user_by_id(user_id)
+
+    if user is None or user.status is not UserStatus.ACTIVE:
+        raise unauthorized()
+
+    return user
+
+
+CurrentUserDep = Annotated[User, Depends(get_current_user)]

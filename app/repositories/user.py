@@ -49,3 +49,9 @@ class UserRepository:
         result = await self._session.scalar(stmt)
 
         return result is not None
+
+    async def get_user_by_id(self, user_id: UUID) -> User | None:
+        stmt = select(User).where(User.id == user_id)
+        result = await self._session.scalar(stmt)
+
+        return result
