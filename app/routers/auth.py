@@ -60,3 +60,8 @@ async def refresh(auth_session_service: AuthSessionServiceDep, data: RefreshToke
         )
 
     return result
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(auth_session_service: AuthSessionServiceDep, data: RefreshToken):
+    await auth_session_service.logout(data.refresh_token.get_secret_value())

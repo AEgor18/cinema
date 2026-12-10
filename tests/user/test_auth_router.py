@@ -85,3 +85,16 @@ def test_refresh_denials_have_same_public_response(
 
     assert response.status_code == 401
     assert response.json() == {"detail": "Invalid credentials"}
+
+
+def test_logout_passes_json_token_and_returns_empty_204(
+    test_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = create_autospec(AuthSessionService, instance=True)
+    monkeypatch.setitem(app.dependency_overrides, get_auth_session_service, lambda: service)
+
+    response = test_client.post("/auth/logout", json={"refresh_token": "test-refresh"})
+
+    assert response.status_code == 204
+    assert response.content == b""
+    service.logout.assert_awaited_once_with("test-refresh")

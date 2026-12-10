@@ -116,3 +116,46 @@ async def test_refresh_replay_preserves_inactive_session(rotation, session_state
 
     assert auth_session.revoked_at == previous_revocation
     repository.add_refresh_token.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("rotated", [False, True], ids=["current-token", "rotated-token"])
+async def test_logout_revokes_session_only_once(rotation, rotated: bool) -> None:
+    service, repository, auth_session, old_token = rotation
+    if rotated:
+        old_token.used_at = datetime.now(UTC)
+
+    assert await service.logout(OLD_TOKEN) is None
+    first_revocation = auth_session.revoked_at
+    assert first_revocation is not None
+    repository.get_session_id_by_token_hash.assert_awaited_once_with(old_token.token_hash)
+    repository.get_session_for_update.assert_awaited_once_with(auth_session.id)
+
+    assert await service.logout(OLD_TOKEN) is None
+    assert auth_session.revoked_at == first_revocation
+    repository.add_refresh_token.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_logout_unknown_token_returns_without_locking(rotation) -> None:
+    service, repository, auth_session, _ = rotation
+    repository.get_session_id_by_token_hash.return_value = None
+
+    assert await service.logout("unknown-test-refresh-token") is None
+
+    assert auth_session.revoked_at is None
+    repository.get_session_for_update.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reason", ["missing-session", "expired"])
+async def test_logout_leaves_missing_or_expired_session_unchanged(rotation, reason: str) -> None:
+    service, repository, auth_session, _ = rotation
+    if reason == "expired":
+        auth_session.expires_at = datetime.now(UTC)
+    else:
+        repository.get_session_for_update.return_value = None
+
+    assert await service.logout(OLD_TOKEN) is None
+
+    assert auth_session.revoked_at is None

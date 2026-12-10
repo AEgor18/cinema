@@ -83,3 +83,23 @@ class AuthSessionService:
         new_access_token = create_token(auth_session.user_id, self._signing_key)
 
         return GrantTokens(access_token=new_access_token, refresh_token=new_refresh_token)
+
+    async def logout(self, token: str) -> None:
+        token_hash = hash_token(token)
+        auth_session_id = await self._repository.get_session_id_by_token_hash(token_hash)
+
+        if auth_session_id is None:
+            return
+
+        auth_session = await self._repository.get_session_for_update(auth_session_id)
+
+        now = datetime.now(UTC)
+
+        if (
+            auth_session is None
+            or auth_session.revoked_at is not None
+            or auth_session.expires_at <= now
+        ):
+            return
+
+        auth_session.revoked_at = now

@@ -442,6 +442,27 @@ async def test_refresh_http_commits_session_revocation_before_returning_401(logi
     assert denied.status_code == 401, denied.text
 
 
+async def test_logout_http_revokes_only_the_selected_session(login_api) -> None:
+    client, factory, user_id = login_api
+    async with factory.begin() as session:
+        assert await UserRepository(session).activate_user(user_id=user_id, now=datetime.now(UTC))
+        service = make_auth_session_service(session)
+        first_token = await service.issue(user_id)
+        second_token = await service.issue(user_id)
+
+    first_payload = {"refresh_token": first_token}
+    for payload in (first_payload, first_payload, {"refresh_token": "unknown-refresh-token"}):
+        response = await client.post("/auth/logout", json=payload)
+        assert response.status_code == 204, response.text
+        assert response.content == b""
+
+    revoked = await client.post("/auth/refresh", json=first_payload)
+    assert revoked.status_code == 401, revoked.text
+
+    unaffected = await client.post("/auth/refresh", json={"refresh_token": second_token})
+    assert unaffected.status_code == 200, unaffected.text
+
+
 @pytest.mark.parametrize("failure", ["unknown-email", "wrong-password", "pending", "suspended"])
 async def test_login_http_rejects_credentials_without_creating_session(
     login_api, failure: str
