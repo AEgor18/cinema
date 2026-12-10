@@ -1,11 +1,15 @@
 from collections.abc import AsyncIterator
 from typing import Annotated
 
-from fastapi import Depends, Request
+import jwt
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_auth_settings, get_email_outbox_settings
 from app.core.email_payload import EmailPayloadCipher
+from app.core.tokens import verify_token
+from app.models.user import User, UserStatus
 from app.repositories.auth_session import AuthSessionRepository
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
@@ -75,3 +79,39 @@ AuthSessionServiceDep = Annotated[AuthSessionService, Depends(get_auth_session_s
 EmailConfirmationServiceDep = Annotated[
     EmailConfirmationService, Depends(get_email_confirmation_service)
 ]
+
+bearer = HTTPBearer(auto_error=False)
+BearerDep = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
+
+
+def unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def get_current_user(credentials: BearerDep, session: SessionDep) -> User:
+    if credentials is None:
+        raise unauthorized()
+
+    auth_session_settings = get_auth_settings()
+
+    try:
+        user_id = verify_token(
+            credentials.credentials, auth_session_settings.jwt_signing_key.get_secret_value()
+        )
+    except (ValueError, jwt.InvalidTokenError) as exc:
+        raise unauthorized() from exc
+
+    user_repository = UserRepository(session)
+    user = await user_repository.get_user_by_id(user_id)
+
+    if user is None or user.status is not UserStatus.ACTIVE:
+        raise unauthorized()
+
+    return user
+
+
+CurrentUserDep = Annotated[User, Depends(get_current_user)]

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, status
 
-from app.dependencies import EmailConfirmationServiceDep, UserServiceDep
+from app.dependencies import CurrentUserDep, EmailConfirmationServiceDep, UserServiceDep
 from app.exceptions import ConfirmReject, UserAlreadyExists
 from app.schemas.token import ConfirmEmail
 from app.schemas.user import UserCreate, UserRead
@@ -26,3 +26,8 @@ async def confirm_email(email_confirm_service: EmailConfirmationServiceDep, data
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid token"
         ) from exc
+
+
+@router.get("/me", response_model=UserRead, status_code=status.HTTP_200_OK)
+async def get_me(current_user: CurrentUserDep):
+    return current_user
