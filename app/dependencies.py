@@ -15,11 +15,14 @@ from app.repositories.auth_session import AuthSessionRepository
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
 from app.repositories.films import FilmRepository
+from app.repositories.hall import HallRepository
+from app.repositories.seat import SeatRepository
 from app.repositories.user import UserRepository
 from app.services.auth_session import AuthSessionService
 from app.services.email_confirmation import EmailConfirmationService
 from app.services.email_verification_token import EmailVerificationTokenService
 from app.services.film import FilmService
+from app.services.hall import HallService
 from app.services.user import UserService
 
 
@@ -132,3 +135,10 @@ def get_film_service(session: SessionDep, storage: S3ObjectStorageDep) -> FilmSe
 
 
 FilmServiceDep = Annotated[FilmService, Depends(get_film_service)]
+
+
+def get_hall_service(session: SessionDep) -> HallService:
+    return HallService(HallRepository(session), SeatRepository(session))
+
+
+HallServiceDep = Annotated[HallService, Depends(get_hall_service)]

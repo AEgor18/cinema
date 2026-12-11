@@ -9,6 +9,7 @@ from app.core.config import get_settings, get_storage_settings
 from app.core.db import make_engine, make_session_factory
 from app.routers.auth import router as auth_router
 from app.routers.film import router as film_router
+from app.routers.hall import router as hall_router
 from app.routers.user import router as user_router
 
 
@@ -41,6 +42,7 @@ app = FastAPI(title="Cinema API", lifespan=lifespan)
 app.include_router(user_router)
 app.include_router(auth_router)
 app.include_router(film_router)
+app.include_router(hall_router)
 
 
 @app.get("/health", status_code=status.HTTP_200_OK)

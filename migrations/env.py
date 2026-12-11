@@ -12,7 +12,9 @@ from app.models.auth_session import AuthSession  # noqa: F401
 from app.models.email_verification_outbox import EmailVerificationOutbox  # noqa: F401
 from app.models.email_verification_token import EmailVerificationToken  # noqa: F401
 from app.models.film import Film  # noqa: F401
+from app.models.hall import Hall  # noqa: F401
 from app.models.refresh_token import RefreshToken  # noqa: F401
+from app.models.seat import Seat  # noqa: F401
 from app.models.user import User  # noqa: F401
 
 if context.config.config_file_name is not None:
