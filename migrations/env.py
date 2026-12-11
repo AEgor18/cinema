@@ -15,6 +15,7 @@ from app.models.film import Film  # noqa: F401
 from app.models.hall import Hall  # noqa: F401
 from app.models.refresh_token import RefreshToken  # noqa: F401
 from app.models.seat import Seat  # noqa: F401
+from app.models.showtime import Showtime  # noqa: F401
 from app.models.user import User  # noqa: F401
 
 if context.config.config_file_name is not None:
