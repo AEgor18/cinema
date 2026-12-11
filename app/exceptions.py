@@ -20,3 +20,7 @@ class FilmNotFound(Exception):
 
 class StorageObjectNotFound(Exception):
     pass
+
+
+class HallNotFound(Exception):
+    pass
