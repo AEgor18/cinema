@@ -9,9 +9,11 @@ from app.core.config import (
     EmailOutboxSettings,
     Settings,
     SmtpEmailSettings,
+    StorageSettings,
     get_auth_settings,
     get_email_outbox_settings,
     get_smtp_settings,
+    get_storage_settings,
 )
 
 
@@ -166,3 +168,51 @@ def test_auth_settings_reject_short_key(key: str, monkeypatch: pytest.MonkeyPatc
     issue = error.value.errors(include_input=False)[0]
     assert issue["loc"] == ("jwt_signing_key",)
     assert issue["type"] == "too_short"
+
+
+@pytest.fixture
+def storage_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CINEMA_S3_ENDPOINT_URL", "http://localhost:9000")
+    monkeypatch.setenv("CINEMA_S3_BUCKET", "cinema-posters")
+    monkeypatch.setenv("CINEMA_S3_ACCESS_KEY", "fake-storage-access")
+    monkeypatch.setenv("CINEMA_S3_SECRET_KEY", "fake-storage-secret")
+
+
+@pytest.mark.usefixtures("storage_environment")
+def test_storage_settings_read_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    settings = get_storage_settings()
+
+    assert str(settings.s3_endpoint_url) == "http://localhost:9000/"
+    assert settings.s3_bucket == "cinema-posters"
+    assert settings.s3_access_key.get_secret_value() == "fake-storage-access"
+    assert settings.s3_secret_key.get_secret_value() == "fake-storage-secret"
+    assert "fake-storage-access" not in repr(settings)
+    assert "fake-storage-secret" not in repr(settings)
+
+
+@pytest.mark.usefixtures("storage_environment")
+@pytest.mark.parametrize(
+    ("variable", "value", "field"),
+    [
+        ("CINEMA_S3_ENDPOINT_URL", "s3://cinema-posters", "s3_endpoint_url"),
+        ("CINEMA_S3_BUCKET", "", "s3_bucket"),
+        ("CINEMA_S3_ACCESS_KEY", "", "s3_access_key"),
+        ("CINEMA_S3_SECRET_KEY", "", "s3_secret_key"),
+        ("CINEMA_S3_SECRET_KEY", None, "s3_secret_key"),
+    ],
+)
+def test_storage_settings_reject_incomplete_config(
+    monkeypatch: pytest.MonkeyPatch, variable: str, value: str | None, field: str
+) -> None:
+    if value is None:
+        monkeypatch.delenv(variable)
+    else:
+        monkeypatch.setenv(variable, value)
+
+    with pytest.raises(ValidationError) as error:
+        StorageSettings(_env_file=None)
+
+    (issue,) = error.value.errors(include_input=False)
+    assert issue["loc"] == (field,)

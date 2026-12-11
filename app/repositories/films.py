@@ -16,6 +16,12 @@ class FilmRepository:
 
         return result
 
+    async def get_active_by_id(self, film_id: UUID) -> Film | None:
+        stmt = select(Film).where(Film.id == film_id, Film.is_active.is_(True))
+        result = await self._session.scalar(stmt)
+
+        return result
+
     async def list_active(self, limit: int, offset: int) -> list[Film]:
         stmt = (
             select(Film)
