@@ -6,6 +6,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.s3_storage import S3ObjectStorage
 from app.core.config import get_auth_settings, get_email_outbox_settings
 from app.core.email_payload import EmailPayloadCipher
 from app.core.tokens import verify_token
@@ -13,10 +14,12 @@ from app.models.user import User, UserStatus
 from app.repositories.auth_session import AuthSessionRepository
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
+from app.repositories.films import FilmRepository
 from app.repositories.user import UserRepository
 from app.services.auth_session import AuthSessionService
 from app.services.email_confirmation import EmailConfirmationService
 from app.services.email_verification_token import EmailVerificationTokenService
+from app.services.film import FilmService
 from app.services.user import UserService
 
 
@@ -115,3 +118,17 @@ async def get_current_user(credentials: BearerDep, session: SessionDep) -> User:
 
 
 CurrentUserDep = Annotated[User, Depends(get_current_user)]
+
+
+def get_s3_object_storage(request: Request) -> S3ObjectStorage:
+    return request.app.state.s3_object_storage
+
+
+S3ObjectStorageDep = Annotated[S3ObjectStorage, Depends(get_s3_object_storage)]
+
+
+def get_film_service(session: SessionDep, storage: S3ObjectStorageDep) -> FilmService:
+    return FilmService(FilmRepository(session), storage)
+
+
+FilmServiceDep = Annotated[FilmService, Depends(get_film_service)]

@@ -61,6 +61,25 @@ class AuthSettings(BaseSettings):
     jwt_signing_key: SecretStr = Field(min_length=32)
 
 
+class StorageSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="CINEMA_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    s3_endpoint_url: HttpUrl
+    s3_bucket: str = Field(min_length=1)
+    s3_access_key: SecretStr = Field(min_length=1)
+    s3_secret_key: SecretStr = Field(min_length=1)
+
+
+def get_storage_settings() -> StorageSettings:
+    return StorageSettings()  # type: ignore[call-arg]
+
+
 def get_auth_settings() -> AuthSettings:
     return AuthSettings()  # type: ignore[call-arg]
 

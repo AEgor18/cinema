@@ -19,5 +19,80 @@ services:
             timeout: 3s
             retries: 10
 
+    s3:
+        profiles: [storage]
+        image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+        entrypoint: [sh, -ec]
+        command:
+            - |
+                if [ ! -s /run/secrets/s3_root_user ] || [ ! -s /run/secrets/s3_root_password ]; then
+                    echo 'Set CINEMA_S3_ROOT_USER and CINEMA_S3_ROOT_PASSWORD' >&2
+                    exit 1
+                fi
+                exec /usr/bin/docker-entrypoint.sh server /data --address :9000
+        environment:
+            MINIO_ROOT_USER_FILE: /run/secrets/s3_root_user
+            MINIO_ROOT_PASSWORD_FILE: /run/secrets/s3_root_password
+            MINIO_BROWSER: 'off'
+        ports:
+            - '127.0.0.1:${CINEMA_S3_PORT:-9000}:9000'
+        volumes:
+            - cinema_s3_data:/data
+        secrets:
+            - s3_root_user
+            - s3_root_password
+        healthcheck:
+            test: ['CMD', 'curl', '-fsS', '-o', '/dev/null', 'http://127.0.0.1:9000/minio/health/live']
+            interval: 5s
+            timeout: 3s
+            retries: 10
+
+    s3-init:
+        profiles: [storage]
+        image: pgsty/mc:RELEASE.2026-10-26T00-00-00Z@sha256:ce62c9053c69ce12a527a322345b5ad9f44b5f8a7b8189f82e516f2e3f30f1d8
+        entrypoint: [sh, -ec]
+        command:
+            - |
+                root_user=$$(cat /run/secrets/s3_root_user)
+                app_user=$$(cat /run/secrets/s3_access_key)
+                app_secret=$$(cat /run/secrets/s3_secret_key)
+                if [ -z "$$app_user" ] || [ -z "$$app_secret" ] || [ "$$app_user" = "$$root_user" ]; then
+                    echo 'Set separate CINEMA_S3_ACCESS_KEY and CINEMA_S3_SECRET_KEY for Cinema' >&2
+                    exit 1
+                fi
+                mc alias set root http://s3:9000 "$$root_user" "$$(cat /run/secrets/s3_root_password)" >/dev/null
+                mc mb --ignore-existing "root/$$S3_BUCKET"
+                mc anonymous set none "root/$$S3_BUCKET"
+                cat > /tmp/posters-policy.json <<EOF
+                {"Version":"2012-10-17","Statement":[
+                  {"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation"],"Resource":["arn:aws:s3:::$$S3_BUCKET"]},
+                  {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::$$S3_BUCKET/*"]}
+                ]}
+                EOF
+                mc admin policy create root cinema-posters /tmp/posters-policy.json
+                mc admin user add root "$$app_user" "$$app_secret" >/dev/null
+                mc admin policy attach root cinema-posters --user "$$app_user" >/dev/null
+        environment:
+            S3_BUCKET: ${CINEMA_S3_BUCKET:-cinema-posters}
+        secrets:
+            - s3_root_user
+            - s3_root_password
+            - s3_access_key
+            - s3_secret_key
+        depends_on:
+            s3:
+                condition: service_healthy
+
 volumes:
     cinema_db_data:
+    cinema_s3_data:
+
+secrets:
+    s3_root_user:
+        environment: CINEMA_S3_ROOT_USER
+    s3_root_password:
+        environment: CINEMA_S3_ROOT_PASSWORD
+    s3_access_key:
+        environment: CINEMA_S3_ACCESS_KEY
+    s3_secret_key:
+        environment: CINEMA_S3_SECRET_KEY

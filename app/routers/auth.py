@@ -36,7 +36,7 @@ router = APIRouter(prefix="/auth", tags=["Auth"], route_class=AuthRoute)
 
 
 @router.post("/login", response_model=GrantTokens, status_code=status.HTTP_200_OK)
-async def login(auth_session_service: AuthSessionServiceDep, data: LoginRequest):
+async def login(auth_session_service: AuthSessionServiceDep, data: LoginRequest) -> GrantTokens:
     try:
         return await auth_session_service.login(data)
     except InvalidCredentials as exc:
@@ -46,7 +46,9 @@ async def login(auth_session_service: AuthSessionServiceDep, data: LoginRequest)
 
 
 @router.post("/refresh", response_model=GrantTokens, status_code=status.HTTP_200_OK)
-async def refresh(auth_session_service: AuthSessionServiceDep, data: RefreshToken):
+async def refresh(
+    auth_session_service: AuthSessionServiceDep, data: RefreshToken
+) -> GrantTokens | JSONResponse:
     try:
         result = await auth_session_service.refresh(data.refresh_token.get_secret_value())
     except InvalidCredentials as exc:
@@ -63,5 +65,5 @@ async def refresh(auth_session_service: AuthSessionServiceDep, data: RefreshToke
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(auth_session_service: AuthSessionServiceDep, data: RefreshToken):
+async def logout(auth_session_service: AuthSessionServiceDep, data: RefreshToken) -> None:
     await auth_session_service.logout(data.refresh_token.get_secret_value())

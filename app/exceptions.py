@@ -12,3 +12,11 @@ class ConfirmReject(Exception):
 
 class InvalidCredentials(Exception):
     pass
+
+
+class FilmNotFound(Exception):
+    pass
+
+
+class StorageObjectNotFound(Exception):
+    pass
