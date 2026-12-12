@@ -24,3 +24,19 @@ class StorageObjectNotFound(Exception):
 
 class HallNotFound(Exception):
     pass
+
+
+class ShowtimeOverlap(Exception):
+    pass
+
+
+class InvalidShowtimeSchedule(Exception):
+    pass
+
+
+class ShowtimeNotFound(Exception):
+    pass
+
+
+class InvalidShowtimeRange(Exception):
+    pass

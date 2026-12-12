@@ -10,19 +10,21 @@ from app.adapters.s3_storage import S3ObjectStorage
 from app.core.config import get_auth_settings, get_email_outbox_settings
 from app.core.email_payload import EmailPayloadCipher
 from app.core.tokens import verify_token
-from app.models.user import User, UserStatus
+from app.models.user import User, UserRole, UserStatus
 from app.repositories.auth_session import AuthSessionRepository
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
 from app.repositories.films import FilmRepository
 from app.repositories.hall import HallRepository
 from app.repositories.seat import SeatRepository
+from app.repositories.showtime import ShowtimeRepository
 from app.repositories.user import UserRepository
 from app.services.auth_session import AuthSessionService
 from app.services.email_confirmation import EmailConfirmationService
 from app.services.email_verification_token import EmailVerificationTokenService
 from app.services.film import FilmService
 from app.services.hall import HallService
+from app.services.showtime import ShowtimeService
 from app.services.user import UserService
 
 
@@ -142,3 +144,25 @@ def get_hall_service(session: SessionDep) -> HallService:
 
 
 HallServiceDep = Annotated[HallService, Depends(get_hall_service)]
+
+
+def get_showtime_service(session: SessionDep) -> ShowtimeService:
+    return ShowtimeService(
+        ShowtimeRepository(session), FilmRepository(session), HallRepository(session)
+    )
+
+
+ShowtimeServiceDep = Annotated[ShowtimeService, Depends(get_showtime_service)]
+
+
+def get_current_admin(current_user: CurrentUserDep) -> User:
+    if current_user.role != UserRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required",
+        )
+
+    return current_user
+
+
+CurrentAdminDep = Annotated[User, Depends(get_current_admin)]

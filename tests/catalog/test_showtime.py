@@ -13,7 +13,26 @@ from app.core.db import make_engine, make_session_factory
 from app.models.film import Film
 from app.models.hall import Hall
 from app.models.showtime import Showtime, ShowtimeStatus
+from app.repositories.showtime import ShowtimeRepository
 from app.schemas.showtime import ShowtimeCreate
+
+
+@pytest.mark.anyio
+async def test_list_filters_by_inclusive_end_and_scheduled_status(database):
+    factory, film_id, hall_id = database
+    exact = showtime(film_id, hall_id, start=moment(16))
+    later = showtime(film_id, hall_id, start=moment(18, 30))
+    cancelled = showtime(film_id, hall_id, start=moment(15), status=ShowtimeStatus.CANCELLED)
+    async with factory() as session:
+        session.add_all([later, cancelled, exact])
+        await session.flush()
+        repository = ShowtimeRepository(session)
+        assert await repository.get_showtimes_by_film(film_id) == [exact, later]
+        assert await repository.get_showtimes_by_film(
+            film_id, start_time=moment(16), end_time=moment(18)
+        ) == [exact]
+        assert await repository.get_showtimes_by_film(film_id, start_time=moment(16, 1)) == [later]
+
 
 MOSCOW = timezone(timedelta(hours=3))
 
