@@ -2,10 +2,13 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
+from pydantic import AwareDatetime
 
-from app.dependencies import FilmServiceDep
-from app.exceptions import FilmNotFound, StorageObjectNotFound
+from app.dependencies import FilmServiceDep, ShowtimeServiceDep
+from app.exceptions import FilmNotFound, InvalidShowtimeRange, StorageObjectNotFound
+from app.models.showtime import Showtime
 from app.schemas.film import FilmRead, to_film_read
+from app.schemas.showtime import ShowtimeRead
 
 router = APIRouter(prefix="/films", tags=["Film"])
 
@@ -57,3 +60,25 @@ async def get_list_films(
         result.append(to_film_read(film, str(poster_url)))
 
     return result
+
+
+@router.get(
+    "/{film_id}/showtimes", response_model=list[ShowtimeRead], status_code=status.HTTP_200_OK
+)
+async def get_film_showtimes(
+    service: ShowtimeServiceDep,
+    film_id: UUID,
+    start_time: AwareDatetime | None = None,
+    end_time: AwareDatetime | None = None,
+) -> list[Showtime]:
+    try:
+        showtimes = await service.get_showtimes(film_id, start_time, end_time)
+    except FilmNotFound as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Film not found") from exc
+    except InvalidShowtimeRange as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Start time must be before end time",
+        ) from exc
+
+    return showtimes
