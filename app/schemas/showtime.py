@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.models.showtime import ShowtimeStatus
 
@@ -13,6 +13,8 @@ class ShowtimeCreate(BaseModel):
     hall_id: UUID
     starts_at: AwareDatetime
     booking_closes_at: AwareDatetime
+    standard_price_rub: int = Field(ge=1, le=2_147_483_647, strict=True)
+    vip_price_rub: int = Field(ge=1, le=2_147_483_647, strict=True)
 
 
 class ShowtimeRead(BaseModel):

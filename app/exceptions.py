@@ -40,3 +40,7 @@ class ShowtimeNotFound(Exception):
 
 class InvalidShowtimeRange(Exception):
     pass
+
+
+class EmptyHall(Exception):
+    pass

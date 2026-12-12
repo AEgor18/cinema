@@ -18,6 +18,7 @@ from app.repositories.films import FilmRepository
 from app.repositories.hall import HallRepository
 from app.repositories.seat import SeatRepository
 from app.repositories.showtime import ShowtimeRepository
+from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.repositories.user import UserRepository
 from app.services.auth_session import AuthSessionService
 from app.services.email_confirmation import EmailConfirmationService
@@ -148,7 +149,11 @@ HallServiceDep = Annotated[HallService, Depends(get_hall_service)]
 
 def get_showtime_service(session: SessionDep) -> ShowtimeService:
     return ShowtimeService(
-        ShowtimeRepository(session), FilmRepository(session), HallRepository(session)
+        ShowtimeRepository(session),
+        FilmRepository(session),
+        HallRepository(session),
+        ShowtimeSeatRepository(session),
+        SeatRepository(session),
     )
 
 

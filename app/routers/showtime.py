@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, status
 
 from app.dependencies import CurrentAdminDep, ShowtimeServiceDep
 from app.exceptions import (
+    EmptyHall,
     FilmNotFound,
     HallNotFound,
     InvalidShowtimeSchedule,
@@ -11,7 +12,9 @@ from app.exceptions import (
     ShowtimeOverlap,
 )
 from app.models.showtime import Showtime
+from app.models.showtime_seat import ShowtimeSeat
 from app.schemas.showtime import ShowtimeCreate, ShowtimeRead
+from app.schemas.showtime_seat import ShowtimeSeatRead
 
 router = APIRouter(prefix="/showtimes", tags=["Showtime"])
 
@@ -42,6 +45,11 @@ async def create_showtime(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Invalid showtime schedule",
         ) from exc
+    except EmptyHall as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Hall has no active seats",
+        ) from exc
 
     return showtime
 
@@ -57,3 +65,18 @@ async def get_showtime(service: ShowtimeServiceDep, showtime_id: UUID) -> Showti
         ) from exc
 
     return showtime
+
+
+@router.get(
+    "/{showtime_id}/seats", response_model=list[ShowtimeSeatRead], status_code=status.HTTP_200_OK
+)
+async def get_seats(service: ShowtimeServiceDep, showtime_id: UUID) -> list[ShowtimeSeat]:
+    try:
+        seats = await service.get_seats(showtime_id)
+    except ShowtimeNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Showtime not found",
+        ) from exc
+
+    return seats

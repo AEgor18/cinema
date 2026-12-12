@@ -19,7 +19,9 @@ END = START + timedelta(hours=2)
 def schedule_api(monkeypatch):
     films = SimpleNamespace(get_active_by_id=AsyncMock(return_value=object()))
     showtimes = SimpleNamespace(get_showtimes_by_film=AsyncMock(return_value=[]))
-    service = ShowtimeService(showtimes, films, SimpleNamespace())
+    service = ShowtimeService(
+        showtimes, films, SimpleNamespace(), SimpleNamespace(), SimpleNamespace()
+    )
     monkeypatch.setitem(app.dependency_overrides, get_showtime_service, lambda: service)
     client = TestClient(app)
     try:

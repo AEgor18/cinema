@@ -5,16 +5,23 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import delete
+from sqlalchemy import delete, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from app.core.db import make_engine, make_session_factory
 from app.models.film import Film
 from app.models.hall import Hall
+from app.models.seat import Seat, SeatType
 from app.models.showtime import Showtime, ShowtimeStatus
+from app.models.showtime_seat import ShowtimeSeat
+from app.repositories.films import FilmRepository
+from app.repositories.hall import HallRepository
+from app.repositories.seat import SeatRepository
 from app.repositories.showtime import ShowtimeRepository
+from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.schemas.showtime import ShowtimeCreate
+from app.services.showtime import ShowtimeService
 
 
 @pytest.mark.anyio
@@ -58,7 +65,12 @@ def showtime(film_id, hall_id, start=None, **changes):
 @pytest.mark.parametrize("field", ["starts_at", "booking_closes_at"])
 def test_create_rejects_naive_datetime(field):
     values = dict(
-        film_id=uuid4(), hall_id=uuid4(), starts_at=moment(10), booking_closes_at=moment(10)
+        standard_price_rub=300,
+        vip_price_rub=500,
+        film_id=uuid4(),
+        hall_id=uuid4(),
+        starts_at=moment(10),
+        booking_closes_at=moment(10),
     )
     values[field] = datetime(2030, 1, 1, 10)
     with pytest.raises(ValidationError):
@@ -67,6 +79,8 @@ def test_create_rejects_naive_datetime(field):
 
 def test_create_accepts_offsets_and_rejects_calculated_fields():
     values = dict(
+        standard_price_rub=300,
+        vip_price_rub=500,
         film_id=uuid4(),
         hall_id=uuid4(),
         starts_at="2030-01-01T07:00:00Z",
@@ -102,10 +116,83 @@ async def database():
         yield factory, film.id, hall.id
     finally:
         async with factory.begin() as session:
+            showtime_ids = select(Showtime.id).where(Showtime.hall_id == hall.id)
+            await session.execute(
+                delete(ShowtimeSeat).where(ShowtimeSeat.showtime_id.in_(showtime_ids))
+            )
+            await session.execute(delete(Seat).where(Seat.hall_id == hall.id))
             await session.execute(delete(Showtime).where(Showtime.hall_id == hall.id))
             await session.execute(delete(Hall).where(Hall.id == hall.id))
             await session.execute(delete(Film).where(Film.id == film.id))
         await engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_create_showtime_and_seats_are_atomic(database, fail):
+    factory, film_id, hall_id = database
+    chairs = [
+        Seat(hall_id=hall_id, row_number=1, seat_number=1, seat_type=SeatType.STANDARD),
+        Seat(hall_id=hall_id, row_number=1, seat_number=2, seat_type=SeatType.VIP),
+        Seat(hall_id=hall_id, row_number=1, seat_number=3, seat_type=SeatType.VIP, is_active=False),
+    ]
+    async with factory.begin() as session:
+        session.add_all(chairs)
+
+    class FailingSeatRepository(ShowtimeSeatRepository):
+        async def add_many(self, seats):
+            await super().add_many(seats)
+            await self._session.execute(
+                update(ShowtimeSeat).where(ShowtimeSeat.id == seats[0].id).values(price_rub=0)
+            )
+
+    async def create():
+        async with factory.begin() as session:
+            repository = FailingSeatRepository(session) if fail else ShowtimeSeatRepository(session)
+            service = ShowtimeService(
+                ShowtimeRepository(session),
+                FilmRepository(session),
+                HallRepository(session),
+                repository,
+                SeatRepository(session),
+            )
+            await service.create(
+                ShowtimeCreate(
+                    film_id=film_id,
+                    hall_id=hall_id,
+                    starts_at=moment(10),
+                    booking_closes_at=moment(10),
+                    standard_price_rub=300,
+                    vip_price_rub=500,
+                )
+            )
+
+    if fail:
+        with pytest.raises(IntegrityError) as error:
+            await create()
+        assert error.value.driver_exception.constraint_name == "ck_showtime_seats_price_positive"
+    else:
+        await create()
+
+    async with factory() as session:
+        shows = (await session.scalars(select(Showtime).where(Showtime.hall_id == hall_id))).all()
+        snapshots = (
+            await session.scalars(
+                select(ShowtimeSeat)
+                .where(ShowtimeSeat.seat_id.in_([chair.id for chair in chairs]))
+                .order_by(ShowtimeSeat.seat_number)
+            )
+        ).all()
+    if fail:
+        assert not shows
+        assert not snapshots
+    else:
+        assert len(shows) == 1
+        assert [(item.seat_id, item.seat_type, item.price_rub) for item in snapshots] == [
+            (chairs[0].id, SeatType.STANDARD, 300),
+            (chairs[1].id, SeatType.VIP, 500),
+        ]
+        assert all(item.showtime_id == shows[0].id for item in snapshots)
 
 
 @pytest.mark.anyio

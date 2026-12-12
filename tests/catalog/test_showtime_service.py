@@ -6,7 +6,14 @@ from uuid import uuid4
 
 import pytest
 
-from app.exceptions import FilmNotFound, HallNotFound, InvalidShowtimeSchedule, ShowtimeOverlap
+from app.exceptions import (
+    EmptyHall,
+    FilmNotFound,
+    HallNotFound,
+    InvalidShowtimeSchedule,
+    ShowtimeOverlap,
+)
+from app.models.seat import SeatType
 from app.schemas.showtime import ShowtimeCreate
 from app.services.showtime import ShowtimeService
 
@@ -21,10 +28,20 @@ def setup_service():
     halls = SimpleNamespace(get_active_by_id=AsyncMock(return_value=SimpleNamespace()))
 
     async def save(item):
+        item.id = uuid4()
         return item
 
     shows = SimpleNamespace(add_showtime=AsyncMock(side_effect=save))
-    service = ShowtimeService(shows, films, halls)
+    shows.snapshots = SimpleNamespace(add_many=AsyncMock())
+    shows.seats = SimpleNamespace(
+        get_list_active=AsyncMock(
+            return_value=[
+                SimpleNamespace(id=uuid4(), row_number=1, seat_number=number, seat_type=kind)
+                for number, kind in enumerate(SeatType, start=1)
+            ]
+        )
+    )
+    service = ShowtimeService(shows, films, halls, shows.snapshots, shows.seats)
     return service, shows, films, halls
 
 
@@ -33,6 +50,8 @@ def data(hour=10, minute=0, deadline_delta=0, utc=False):
     if utc:
         start = start.astimezone(UTC)
     return ShowtimeCreate(
+        standard_price_rub=300,
+        vip_price_rub=500,
         film_id=uuid4(),
         hall_id=uuid4(),
         starts_at=start,
@@ -110,3 +129,29 @@ def test_get_by_id_raises_when_missing(setup_service):
     shows.get_by_id = AsyncMock(return_value=None)
     with pytest.raises(ShowtimeNotFound):
         asyncio.run(service.get_by_id(uuid4()))
+
+
+def test_create_snapshots_both_seat_categories(setup_service):
+    service, shows, _, _ = setup_service
+    request = data()
+    result = asyncio.run(service.create(request))
+    shows.seats.get_list_active.assert_awaited_once_with(request.hall_id)
+    shows.snapshots.add_many.assert_awaited_once()
+    snapshots = shows.snapshots.add_many.await_args.args[0]
+    assert [(seat.seat_type, seat.price_rub) for seat in snapshots] == [
+        (SeatType.STANDARD, request.standard_price_rub),
+        (SeatType.VIP, request.vip_price_rub),
+    ]
+    assert [seat.seat_id for seat in snapshots] == [
+        seat.id for seat in shows.seats.get_list_active.return_value
+    ]
+    assert all(seat.showtime_id == result.id for seat in snapshots)
+
+
+def test_create_rejects_empty_hall_without_inserting_snapshots(setup_service):
+    service, shows, _, _ = setup_service
+    shows.seats.get_list_active.return_value = []
+    with pytest.raises(EmptyHall):
+        asyncio.run(service.create(data()))
+    shows.add_showtime.assert_not_awaited()
+    shows.snapshots.add_many.assert_not_awaited()

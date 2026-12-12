@@ -7,7 +7,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.dependencies import get_current_user, get_session, get_showtime_service
-from app.exceptions import FilmNotFound, HallNotFound, InvalidShowtimeSchedule, ShowtimeOverlap
+from app.exceptions import (
+    EmptyHall,
+    FilmNotFound,
+    HallNotFound,
+    InvalidShowtimeSchedule,
+    ShowtimeOverlap,
+)
 from app.main import app
 from app.models.showtime import Showtime, ShowtimeStatus
 from app.models.user import UserRole
@@ -29,6 +35,8 @@ def showtime_api(monkeypatch):
 
 def payload():
     return dict(
+        standard_price_rub=300,
+        vip_price_rub=500,
         film_id=str(uuid4()),
         hall_id=str(uuid4()),
         starts_at="2030-01-01T10:00:00+03:00",
@@ -71,6 +79,7 @@ def test_admin_creates_showtime_and_receives_public_schema(showtime_api):
         (HallNotFound, 404, "Hall not found"),
         (ShowtimeOverlap, 409, "Showtime is not available at this time"),
         (InvalidShowtimeSchedule, 422, "Invalid showtime schedule"),
+        (EmptyHall, 422, "Hall has no active seats"),
     ],
 )
 def test_creation_maps_expected_errors(showtime_api, exception, status, detail):
@@ -163,3 +172,50 @@ def test_get_invalid_showtime_id_returns_422(showtime_api):
     response = client.get("/showtimes/invalid")
     assert response.status_code == 422
     service.get_by_id.assert_not_awaited()
+
+
+@pytest.mark.parametrize("has_seats", [True, False])
+def test_showtime_seats_response(showtime_api, has_seats):
+    from app.models.seat import SeatType
+    from app.models.showtime_seat import ShowtimeSeat
+
+    client, service = showtime_api
+    showtime_id = uuid4()
+    seat = ShowtimeSeat(
+        id=uuid4(),
+        showtime_id=showtime_id,
+        seat_id=uuid4(),
+        row_number=2,
+        seat_number=3,
+        seat_type=SeatType.VIP,
+        price_rub=500,
+    )
+    service.get_seats = AsyncMock(return_value=[seat] if has_seats else [])
+    response = client.get(f"/showtimes/{showtime_id}/seats")
+    assert response.status_code == 200
+    assert response.json() == (
+        [
+            {
+                "id": str(seat.id),
+                "showtime_id": str(showtime_id),
+                "seat_id": str(seat.seat_id),
+                "row_number": 2,
+                "seat_number": 3,
+                "seat_type": "vip",
+                "price_rub": 500,
+            }
+        ]
+        if has_seats
+        else []
+    )
+    service.get_seats.assert_awaited_once_with(showtime_id)
+
+
+def test_showtime_seats_missing_showtime(showtime_api):
+    from app.exceptions import ShowtimeNotFound
+
+    client, service = showtime_api
+    service.get_seats = AsyncMock(side_effect=ShowtimeNotFound)
+    response = client.get(f"/showtimes/{uuid4()}/seats")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Showtime not found"}
