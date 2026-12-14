@@ -44,3 +44,19 @@ class InvalidShowtimeRange(Exception):
 
 class EmptyHall(Exception):
     pass
+
+
+class ShowtimeSeatIds(Exception):
+    pass
+
+
+class ShowtimeHoldExpired(Exception):
+    pass
+
+
+class ShowtimeBookingClosed(Exception):
+    pass
+
+
+class SeatHoldConflict(Exception):
+    pass
