@@ -12,6 +12,8 @@ from app.exceptions import (
     FilmNotFound,
     HallNotFound,
     InvalidShowtimeSchedule,
+    SeatHoldConflict,
+    ShowtimeBookingClosed,
     ShowtimeOverlap,
 )
 from app.main import app
@@ -21,10 +23,12 @@ from app.models.user import UserRole
 
 @pytest.fixture
 def showtime_api(monkeypatch):
-    service = SimpleNamespace(create=AsyncMock())
+    service = SimpleNamespace(create=AsyncMock(), hold_seats=AsyncMock())
     monkeypatch.setitem(app.dependency_overrides, get_showtime_service, lambda: service)
     monkeypatch.setitem(
-        app.dependency_overrides, get_current_user, lambda: SimpleNamespace(role=UserRole.ADMIN)
+        app.dependency_overrides,
+        get_current_user,
+        lambda: SimpleNamespace(id=uuid4(), role=UserRole.ADMIN),
     )
     client = TestClient(app)
     try:
@@ -219,3 +223,47 @@ def test_showtime_seats_missing_showtime(showtime_api):
     response = client.get(f"/showtimes/{uuid4()}/seats")
     assert response.status_code == 404
     assert response.json() == {"detail": "Showtime not found"}
+
+
+def test_hold_returns_created_hold_for_authenticated_user(showtime_api, monkeypatch):
+    client, service = showtime_api
+    user_id, showtime_id, seat_id = uuid4(), uuid4(), uuid4()
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_current_user,
+        lambda: SimpleNamespace(id=user_id, role=UserRole.USER),
+    )
+    hold = SimpleNamespace(id=uuid4(), showtime_id=showtime_id, expires_at=datetime.now(UTC))
+    service.hold_seats.return_value = hold
+
+    response = client.post(f"/showtimes/{showtime_id}/holds", json=[str(seat_id)])
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body == {
+        "id": str(hold.id),
+        "showtime_id": str(showtime_id),
+        "seat_ids": [str(seat_id)],
+        "expires_at": body["expires_at"],
+    }
+    assert datetime.fromisoformat(body["expires_at"]) == hold.expires_at
+    service.hold_seats.assert_awaited_once_with(
+        user_id=user_id, showtime_id=showtime_id, seat_ids=[seat_id]
+    )
+
+
+@pytest.mark.parametrize(
+    "error,detail",
+    [
+        (ShowtimeBookingClosed, "Time for booking expired"),
+        (SeatHoldConflict, "One or more seats is booked"),
+    ],
+)
+def test_hold_maps_conflicts(showtime_api, error, detail):
+    client, service = showtime_api
+    service.hold_seats.side_effect = error
+
+    response = client.post(f"/showtimes/{uuid4()}/holds", json=[str(uuid4())])
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": detail}

@@ -41,7 +41,7 @@ def setup_service():
             ]
         )
     )
-    service = ShowtimeService(shows, films, halls, shows.snapshots, shows.seats)
+    service = ShowtimeService(shows, films, halls, shows.snapshots, shows.seats, SimpleNamespace())
     return service, shows, films, halls
 
 

@@ -23,3 +23,15 @@ class ShowtimeSeatRepository:
         result = await self._session.scalars(stmt)
 
         return list(result)
+
+    async def lock_seats(self, showtime_id: UUID, seat_ids: list[UUID]) -> list[ShowtimeSeat]:
+        stmt = (
+            select(ShowtimeSeat)
+            .where(ShowtimeSeat.showtime_id == showtime_id, ShowtimeSeat.id.in_(seat_ids))
+            .order_by(ShowtimeSeat.id)
+            .with_for_update()
+        )
+
+        result = await self._session.scalars(stmt)
+
+        return list(result)

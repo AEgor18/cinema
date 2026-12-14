@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -8,14 +8,19 @@ from app.exceptions import (
     HallNotFound,
     InvalidShowtimeRange,
     InvalidShowtimeSchedule,
+    SeatHoldConflict,
+    ShowtimeBookingClosed,
     ShowtimeNotFound,
+    ShowtimeSeatIds,
 )
 from app.models.seat import SeatType
-from app.models.showtime import Showtime
+from app.models.seat_hold import SeatHold
+from app.models.showtime import Showtime, ShowtimeStatus
 from app.models.showtime_seat import ShowtimeSeat
 from app.repositories.films import FilmRepository
 from app.repositories.hall import HallRepository
 from app.repositories.seat import SeatRepository
+from app.repositories.seat_hold import SeatHoldRepository
 from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.schemas.showtime import ShowtimeCreate
@@ -29,12 +34,14 @@ class ShowtimeService:
         hall_repository: HallRepository,
         showtime_seat_repository: ShowtimeSeatRepository,
         seat_repository: SeatRepository,
+        seat_hold_repository: SeatHoldRepository,
     ) -> None:
         self._showtime_repository = showtime_repository
         self._film_repository = film_repository
         self._hall_repository = hall_repository
         self._showtime_seat_repository = showtime_seat_repository
         self._seat_repository = seat_repository
+        self._seat_hold_repository = seat_hold_repository
 
     async def create(self, data: ShowtimeCreate) -> Showtime:
         film = await self._film_repository.get_active_by_id(data.film_id)
@@ -126,3 +133,65 @@ class ShowtimeService:
             raise ShowtimeNotFound
 
         return await self._showtime_seat_repository.get_seats(showtime_id)
+
+    async def lock_seats(self, showtime_id: UUID, seat_ids: list[UUID]) -> list[ShowtimeSeat]:
+        seat_ids_set = set(seat_ids)
+
+        if len(seat_ids_set) == 0 or len(seat_ids_set) != len(seat_ids):
+            raise ShowtimeSeatIds
+
+        showtime = await self._showtime_repository.get_by_id(showtime_id)
+
+        if showtime is None:
+            raise ShowtimeNotFound
+
+        seats = await self._showtime_seat_repository.lock_seats(showtime_id, seat_ids)
+
+        if len(seats) != len(seat_ids_set):
+            raise ShowtimeSeatIds
+
+        return seats
+
+    async def hold_seats(
+        self,
+        *,
+        user_id: UUID,
+        showtime_id: UUID,
+        seat_ids: list[UUID],
+    ) -> SeatHold:
+        seats = await self.lock_seats(showtime_id, seat_ids)
+        hold_ids_set = set()
+
+        for seat in seats:
+            hold_ids_set.add(seat.hold_id)
+
+        hold_ids = list(hold_id for hold_id in hold_ids_set if hold_id is not None)
+
+        if len(hold_ids) != 0:
+            hold_seats = await self._seat_hold_repository.get_by_ids(hold_ids)
+        else:
+            hold_seats = {}
+
+        showtime = await self.get_by_id(showtime_id)
+        now = datetime.now(UTC)
+
+        if showtime.booking_closes_at <= now or showtime.status == ShowtimeStatus.CANCELLED:
+            raise ShowtimeBookingClosed
+
+        for hold in hold_seats.values():
+            if hold.expires_at > now:
+                raise SeatHoldConflict
+
+        seat_hold = await self._seat_hold_repository.add_hold(
+            SeatHold(
+                user_id=user_id,
+                showtime_id=showtime_id,
+                created_at=now,
+                expires_at=now + timedelta(minutes=10),
+            )
+        )
+
+        for seat in seats:
+            seat.hold_id = seat_hold.id
+
+        return seat_hold

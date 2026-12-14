@@ -1,6 +1,13 @@
-from uuid import UUID, uuid7
+from uuid import UUID
 
-from sqlalchemy import CheckConstraint, Enum, ForeignKey, UniqueConstraint, Uuid
+from sqlalchemy import (
+    CheckConstraint,
+    Enum,
+    ForeignKey,
+    ForeignKeyConstraint,
+    UniqueConstraint,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base
@@ -14,9 +21,14 @@ class ShowtimeSeat(Base):
         CheckConstraint("row_number > 0", name="ck_showtime_seats_row_positive"),
         CheckConstraint("seat_number > 0", name="ck_showtime_seats_seat_positive"),
         CheckConstraint("price_rub >= 1", name="ck_showtime_seats_price_positive"),
+        ForeignKeyConstraint(
+            ["hold_id", "showtime_id"],
+            ["seat_holds.id", "seat_holds.showtime_id"],
+            name="fk_showtime_seats_hold_showtime",
+            ondelete="RESTRICT",
+        ),
     )
 
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid7)
     showtime_id: Mapped[UUID] = mapped_column(ForeignKey("showtimes.id", ondelete="RESTRICT"))
     seat_id: Mapped[UUID] = mapped_column(ForeignKey("seats.id", ondelete="RESTRICT"))
     row_number: Mapped[int]
@@ -31,3 +43,4 @@ class ShowtimeSeat(Base):
         )
     )
     price_rub: Mapped[int]
+    hold_id: Mapped[UUID | None] = mapped_column(Uuid)

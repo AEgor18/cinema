@@ -1,6 +1,6 @@
 import asyncio
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -10,14 +10,18 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from app.core.db import make_engine, make_session_factory
+from app.exceptions import SeatHoldConflict
 from app.models.film import Film
 from app.models.hall import Hall
 from app.models.seat import Seat, SeatType
+from app.models.seat_hold import SeatHold
 from app.models.showtime import Showtime, ShowtimeStatus
 from app.models.showtime_seat import ShowtimeSeat
+from app.models.user import User
 from app.repositories.films import FilmRepository
 from app.repositories.hall import HallRepository
 from app.repositories.seat import SeatRepository
+from app.repositories.seat_hold import SeatHoldRepository
 from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.schemas.showtime import ShowtimeCreate
@@ -120,6 +124,7 @@ async def database():
             await session.execute(
                 delete(ShowtimeSeat).where(ShowtimeSeat.showtime_id.in_(showtime_ids))
             )
+            await session.execute(delete(SeatHold).where(SeatHold.showtime_id.in_(showtime_ids)))
             await session.execute(delete(Seat).where(Seat.hall_id == hall.id))
             await session.execute(delete(Showtime).where(Showtime.hall_id == hall.id))
             await session.execute(delete(Hall).where(Hall.id == hall.id))
@@ -155,6 +160,7 @@ async def test_create_showtime_and_seats_are_atomic(database, fail):
                 HallRepository(session),
                 repository,
                 SeatRepository(session),
+                SeatHoldRepository(session),
             )
             await service.create(
                 ShowtimeCreate(
@@ -261,3 +267,114 @@ async def test_concurrent_overlap_allows_exactly_one_commit(database):
     async with asyncio.timeout(10):
         results = await asyncio.gather(insert(), insert())
     assert sorted(results) == ["conflict", "saved"]
+
+
+@pytest.fixture
+async def hold_setup(database):
+    factory, film_id, hall_id = database
+    start = datetime.now(MOSCOW).replace(hour=10, minute=0, second=0, microsecond=0)
+    users = [
+        User(
+            username=uuid4().hex,
+            email=f"{uuid4().hex}@example.test",
+            password_hash="test",
+            birth_date=date(1990, 1, 1),
+        )
+        for _ in range(2)
+    ]
+    async with factory.begin() as session:
+        session.add_all(users)
+        session.add_all(
+            Seat(hall_id=hall_id, row_number=1, seat_number=i, seat_type=SeatType.STANDARD)
+            for i in range(1, 4)
+        )
+        await session.flush()
+        service = make_hold_service(session)
+        show = await service.create(
+            ShowtimeCreate(
+                film_id=film_id,
+                hall_id=hall_id,
+                starts_at=start + timedelta(days=1),
+                booking_closes_at=start + timedelta(days=1),
+                standard_price_rub=300,
+                vip_price_rub=500,
+            )
+        )
+        seats = await service.get_seats(show.id)
+    try:
+        yield factory, show.id, [seat.id for seat in seats], [user.id for user in users]
+    finally:
+        async with factory.begin() as session:
+            await session.execute(
+                update(ShowtimeSeat).where(ShowtimeSeat.showtime_id == show.id).values(hold_id=None)
+            )
+            await session.execute(delete(SeatHold).where(SeatHold.showtime_id == show.id))
+            await session.execute(delete(User).where(User.id.in_([user.id for user in users])))
+
+
+def make_hold_service(session):
+    return ShowtimeService(
+        ShowtimeRepository(session),
+        FilmRepository(session),
+        HallRepository(session),
+        ShowtimeSeatRepository(session),
+        SeatRepository(session),
+        SeatHoldRepository(session),
+    )
+
+
+@pytest.mark.anyio
+async def test_hold_replaces_expired_hold(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        old_hold = await make_hold_service(session).hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[:2], user_id=users[0]
+        )
+        assert old_hold.expires_at - old_hold.created_at == timedelta(minutes=10)
+        now = datetime.now(UTC)
+        old_hold.created_at = now - timedelta(minutes=11)
+        old_hold.expires_at = now - timedelta(minutes=1)
+
+    async with factory.begin() as session:
+        new_hold = await make_hold_service(session).hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[1:], user_id=users[1]
+        )
+
+    async with factory() as session:
+        seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
+        assert new_hold.id != old_hold.id
+        assert [seat.hold_id for seat in seats] == [old_hold.id, new_hold.id, new_hold.id]
+
+
+@pytest.mark.anyio
+async def test_overlapping_holds_commit_only_one_group(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+
+    async def hold(selection, user_id):
+        try:
+            async with factory.begin() as session:
+                return await make_hold_service(session).hold_seats(
+                    showtime_id=showtime_id, seat_ids=selection, user_id=user_id
+                )
+        except SeatHoldConflict:
+            return None
+
+    selections = (seat_ids[:2], seat_ids[1:])
+    async with asyncio.timeout(10):
+        results = await asyncio.gather(hold(selections[0], users[0]), hold(selections[1], users[1]))
+
+    winners = [
+        (result, selection)
+        for result, selection in zip(results, selections, strict=True)
+        if result is not None
+    ]
+    assert len(winners) == 1
+    winner, selection = winners[0]
+    async with factory() as session:
+        seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
+        assert {seat.id: seat.hold_id for seat in seats} == {
+            seat_id: winner.id if seat_id in selection else None for seat_id in seat_ids
+        }
+        assert (
+            await session.scalars(select(SeatHold.id).where(SeatHold.showtime_id == showtime_id))
+        ).all() == [winner.id]

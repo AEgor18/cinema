@@ -17,6 +17,7 @@ from app.repositories.email_verification_token import EmailVerificationTokenRepo
 from app.repositories.films import FilmRepository
 from app.repositories.hall import HallRepository
 from app.repositories.seat import SeatRepository
+from app.repositories.seat_hold import SeatHoldRepository
 from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.repositories.user import UserRepository
@@ -154,6 +155,7 @@ def get_showtime_service(session: SessionDep) -> ShowtimeService:
         HallRepository(session),
         ShowtimeSeatRepository(session),
         SeatRepository(session),
+        SeatHoldRepository(session),
     )
 
 

@@ -1,8 +1,8 @@
 from datetime import datetime
 from enum import StrEnum
-from uuid import UUID, uuid7
+from uuid import UUID
 
-from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, Uuid, func, text
+from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, func, text
 from sqlalchemy.dialects.postgresql import ExcludeConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -37,7 +37,6 @@ class Showtime(Base):
         ),
     )
 
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid7)
     film_id: Mapped[UUID] = mapped_column(ForeignKey("films.id", ondelete="RESTRICT"))
     hall_id: Mapped[UUID] = mapped_column(ForeignKey("halls.id", ondelete="RESTRICT"))
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -54,4 +53,3 @@ class Showtime(Base):
         ),
         server_default=ShowtimeStatus.SCHEDULED.value,
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

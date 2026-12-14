@@ -2,17 +2,21 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, status
 
-from app.dependencies import CurrentAdminDep, ShowtimeServiceDep
+from app.dependencies import CurrentAdminDep, CurrentUserDep, ShowtimeServiceDep
 from app.exceptions import (
     EmptyHall,
     FilmNotFound,
     HallNotFound,
     InvalidShowtimeSchedule,
+    SeatHoldConflict,
+    ShowtimeBookingClosed,
     ShowtimeNotFound,
     ShowtimeOverlap,
+    ShowtimeSeatIds,
 )
 from app.models.showtime import Showtime
 from app.models.showtime_seat import ShowtimeSeat
+from app.schemas.seat_hold import SeatHoldRead
 from app.schemas.showtime import ShowtimeCreate, ShowtimeRead
 from app.schemas.showtime_seat import ShowtimeSeatRead
 
@@ -80,3 +84,44 @@ async def get_seats(service: ShowtimeServiceDep, showtime_id: UUID) -> list[Show
         ) from exc
 
     return seats
+
+
+@router.post(
+    "/{showtime_id}/holds",
+    response_model=SeatHoldRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def hold_seats(
+    user: CurrentUserDep, service: ShowtimeServiceDep, showtime_id: UUID, seat_ids: list[UUID]
+) -> SeatHoldRead:
+    try:
+        seat_hold = await service.hold_seats(
+            user_id=user.id, showtime_id=showtime_id, seat_ids=seat_ids
+        )
+    except ShowtimeNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Showtime not found",
+        ) from exc
+    except ShowtimeSeatIds as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Showtime ids list cant be empty or include duplicates or include wrong seats",
+        ) from exc
+    except ShowtimeBookingClosed as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Time for booking expired",
+        ) from exc
+    except SeatHoldConflict as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="One or more seats is booked",
+        ) from exc
+
+    return SeatHoldRead(
+        id=seat_hold.id,
+        showtime_id=seat_hold.showtime_id,
+        expires_at=seat_hold.expires_at,
+        seat_ids=seat_ids,
+    )
