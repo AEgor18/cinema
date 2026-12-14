@@ -1,4 +1,4 @@
-from uuid import UUID, uuid7
+from uuid import UUID
 
 from sqlalchemy import (
     CheckConstraint,
@@ -29,7 +29,6 @@ class ShowtimeSeat(Base):
         ),
     )
 
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid7)
     showtime_id: Mapped[UUID] = mapped_column(ForeignKey("showtimes.id", ondelete="RESTRICT"))
     seat_id: Mapped[UUID] = mapped_column(ForeignKey("seats.id", ondelete="RESTRICT"))
     row_number: Mapped[int]

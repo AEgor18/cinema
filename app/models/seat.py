@@ -1,15 +1,11 @@
-from datetime import datetime
 from enum import StrEnum
-from uuid import UUID, uuid7
+from uuid import UUID
 
 from sqlalchemy import (
     CheckConstraint,
-    DateTime,
     Enum,
     ForeignKey,
     UniqueConstraint,
-    Uuid,
-    func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -35,7 +31,6 @@ class Seat(Base):
         ),
     )
 
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid7)
     hall_id: Mapped[UUID] = mapped_column(ForeignKey("halls.id", ondelete="RESTRICT"))
     row_number: Mapped[int]
     seat_number: Mapped[int]
@@ -49,4 +44,3 @@ class Seat(Base):
         )
     )
     is_active: Mapped[bool] = mapped_column(server_default="True")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
