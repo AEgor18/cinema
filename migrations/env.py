@@ -13,11 +13,13 @@ from app.models.email_verification_outbox import EmailVerificationOutbox  # noqa
 from app.models.email_verification_token import EmailVerificationToken  # noqa: F401
 from app.models.film import Film  # noqa: F401
 from app.models.hall import Hall  # noqa: F401
+from app.models.order import Order  # noqa: F401
 from app.models.refresh_token import RefreshToken  # noqa: F401
 from app.models.seat import Seat  # noqa: F401
 from app.models.seat_hold import SeatHold  # noqa: F401
 from app.models.showtime import Showtime  # noqa: F401
 from app.models.showtime_seat import ShowtimeSeat  # noqa: F401
+from app.models.ticket import Ticket  # noqa: F401
 from app.models.user import User  # noqa: F401
 
 if context.config.config_file_name is not None:
