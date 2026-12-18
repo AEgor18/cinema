@@ -182,48 +182,39 @@ def test_get_invalid_showtime_id_returns_422(showtime_api):
     service.get_by_id.assert_not_awaited()
 
 
-@pytest.mark.parametrize("has_seats", [True, False])
-def test_showtime_seats_response(showtime_api, has_seats):
+@pytest.mark.parametrize("is_available", [True, False, None])
+def test_showtime_seats_response(showtime_api, is_available):
     from app.models.seat import SeatType
-    from app.models.showtime_seat import ShowtimeSeat
+    from app.schemas.showtime_seat import ShowtimeSeatRead
 
     client, service = showtime_api
     showtime_id = uuid4()
-    seat = ShowtimeSeat(
-        id=uuid4(),
-        showtime_id=showtime_id,
-        seat_id=uuid4(),
-        row_number=2,
-        seat_number=3,
-        seat_type=SeatType.VIP,
-        price_rub=500,
-    )
-    service.get_seats = AsyncMock(return_value=[seat] if has_seats else [])
+    seats = []
+    if is_available is not None:
+        seats.append(
+            ShowtimeSeatRead(
+                id=uuid4(),
+                showtime_id=showtime_id,
+                seat_id=uuid4(),
+                row_number=2,
+                seat_number=3,
+                seat_type=SeatType.VIP,
+                price_rub=500,
+                is_available=is_available,
+            )
+        )
+    service.get_seats_with_availability = AsyncMock(return_value=seats)
     response = client.get(f"/showtimes/{showtime_id}/seats")
     assert response.status_code == 200
-    assert response.json() == (
-        [
-            {
-                "id": str(seat.id),
-                "showtime_id": str(showtime_id),
-                "seat_id": str(seat.seat_id),
-                "row_number": 2,
-                "seat_number": 3,
-                "seat_type": "vip",
-                "price_rub": 500,
-            }
-        ]
-        if has_seats
-        else []
-    )
-    service.get_seats.assert_awaited_once_with(showtime_id)
+    assert response.json() == [seat.model_dump(mode="json") for seat in seats]
+    service.get_seats_with_availability.assert_awaited_once_with(showtime_id)
 
 
 def test_showtime_seats_missing_showtime(showtime_api):
     from app.exceptions import ShowtimeNotFound
 
     client, service = showtime_api
-    service.get_seats = AsyncMock(side_effect=ShowtimeNotFound)
+    service.get_seats_with_availability = AsyncMock(side_effect=ShowtimeNotFound)
     response = client.get(f"/showtimes/{uuid4()}/seats")
     assert response.status_code == 404
     assert response.json() == {"detail": "Showtime not found"}

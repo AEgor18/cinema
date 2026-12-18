@@ -308,7 +308,7 @@ async def hold_setup(database):
                 vip_price_rub=500,
             )
         )
-        seats = await service.get_seats(show.id)
+        seats = await ShowtimeSeatRepository(session).get_seats(show.id)
     try:
         yield factory, show.id, [seat.id for seat in seats], [user.id for user in users]
     finally:
@@ -456,3 +456,44 @@ async def test_failed_ticket_write_rolls_back_order_and_keeps_hold(hold_setup):
         )
         seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
         assert [seat.hold_id for seat in seats] == [hold.id, hold.id, None]
+
+
+@pytest.mark.anyio
+async def test_seat_availability_distinguishes_sold_held_and_free_seats(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        service = make_hold_service(session)
+        sold = await service.hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[:1], user_id=users[0]
+        )
+        await service.confirm_hold(showtime_id=showtime_id, hold_id=sold.id, user_id=users[0])
+        held = await service.hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[1:2], user_id=users[1]
+        )
+
+    async with factory() as session:
+        seats = await make_hold_service(session).get_seats_with_availability(showtime_id)
+        assert [seat.id for seat in seats] == seat_ids
+        assert [seat.is_available for seat in seats] == [False, False, True]
+
+        at_expiry = await ShowtimeSeatRepository(session).get_seats_with_availability(
+            showtime_id, held.expires_at
+        )
+        assert [available for _, available in at_expiry] == [False, True, True]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_seat_availability_keeps_all_seats_when_sales_are_closed(hold_setup, cancelled):
+    factory, showtime_id, seat_ids, _ = hold_setup
+    changes = (
+        {"status": ShowtimeStatus.CANCELLED}
+        if cancelled
+        else {"booking_closes_at": datetime.now(UTC)}
+    )
+    async with factory.begin() as session:
+        await session.execute(update(Showtime).where(Showtime.id == showtime_id).values(**changes))
+        seats = await make_hold_service(session).get_seats_with_availability(showtime_id)
+
+    assert [seat.id for seat in seats] == seat_ids
+    assert [seat.is_available for seat in seats] == [False, False, False]

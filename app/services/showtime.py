@@ -31,6 +31,7 @@ from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.repositories.ticket import TicketRepository
 from app.schemas.showtime import ShowtimeCreate
+from app.schemas.showtime_seat import ShowtimeSeatRead
 
 
 class ShowtimeService:
@@ -136,14 +137,6 @@ class ShowtimeService:
             raise InvalidShowtimeRange
 
         return await self._showtime_repository.get_showtimes_by_film(film_id, start_time, end_time)
-
-    async def get_seats(self, showtime_id: UUID) -> list[ShowtimeSeat]:
-        showtime = await self._showtime_repository.get_by_id(showtime_id)
-
-        if showtime is None:
-            raise ShowtimeNotFound
-
-        return await self._showtime_seat_repository.get_seats(showtime_id)
 
     async def lock_seats(self, showtime_id: UUID, seat_ids: list[UUID]) -> list[ShowtimeSeat]:
         seat_ids_set = set(seat_ids)
@@ -256,3 +249,23 @@ class ShowtimeService:
             seat.hold_id = None
 
         return created_order
+
+    async def get_seats_with_availability(self, showtime_id: UUID) -> list[ShowtimeSeatRead]:
+        await self.get_by_id(showtime_id)
+
+        now = datetime.now(UTC)
+        seats = await self._showtime_seat_repository.get_seats_with_availability(showtime_id, now)
+
+        return [
+            ShowtimeSeatRead(
+                id=seat.id,
+                showtime_id=showtime_id,
+                seat_id=seat.seat_id,
+                row_number=seat.row_number,
+                seat_number=seat.seat_number,
+                seat_type=seat.seat_type,
+                price_rub=seat.price_rub,
+                is_available=availability,
+            )
+            for seat, availability in seats
+        ]

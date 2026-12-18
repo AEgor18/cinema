@@ -18,7 +18,6 @@ from app.exceptions import (
     ShowtimeSeatIds,
 )
 from app.models.showtime import Showtime
-from app.models.showtime_seat import ShowtimeSeat
 from app.schemas.order import OrderRead
 from app.schemas.seat_hold import SeatHoldRead
 from app.schemas.showtime import ShowtimeCreate, ShowtimeRead
@@ -78,9 +77,9 @@ async def get_showtime(service: ShowtimeServiceDep, showtime_id: UUID) -> Showti
 @router.get(
     "/{showtime_id}/seats", response_model=list[ShowtimeSeatRead], status_code=status.HTTP_200_OK
 )
-async def get_seats(service: ShowtimeServiceDep, showtime_id: UUID) -> list[ShowtimeSeat]:
+async def get_seats(service: ShowtimeServiceDep, showtime_id: UUID) -> list[ShowtimeSeatRead]:
     try:
-        seats = await service.get_seats(showtime_id)
+        seats = await service.get_seats_with_availability(showtime_id)
     except ShowtimeNotFound as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

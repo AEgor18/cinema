@@ -15,3 +15,4 @@ class ShowtimeSeatRead(BaseModel):
     seat_number: int
     seat_type: SeatType
     price_rub: int
+    is_available: bool
