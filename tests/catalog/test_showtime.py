@@ -13,17 +13,21 @@ from app.core.db import make_engine, make_session_factory
 from app.exceptions import SeatHoldConflict
 from app.models.film import Film
 from app.models.hall import Hall
+from app.models.order import Order
 from app.models.seat import Seat, SeatType
 from app.models.seat_hold import SeatHold
 from app.models.showtime import Showtime, ShowtimeStatus
 from app.models.showtime_seat import ShowtimeSeat
+from app.models.ticket import Ticket
 from app.models.user import User
 from app.repositories.films import FilmRepository
 from app.repositories.hall import HallRepository
+from app.repositories.order import OrderRepository
 from app.repositories.seat import SeatRepository
 from app.repositories.seat_hold import SeatHoldRepository
 from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
+from app.repositories.ticket import TicketRepository
 from app.schemas.showtime import ShowtimeCreate
 from app.services.showtime import ShowtimeService
 
@@ -121,6 +125,8 @@ async def database():
     finally:
         async with factory.begin() as session:
             showtime_ids = select(Showtime.id).where(Showtime.hall_id == hall.id)
+            await session.execute(delete(Ticket).where(Ticket.showtime_id.in_(showtime_ids)))
+            await session.execute(delete(Order).where(Order.showtime_id.in_(showtime_ids)))
             await session.execute(
                 delete(ShowtimeSeat).where(ShowtimeSeat.showtime_id.in_(showtime_ids))
             )
@@ -161,6 +167,8 @@ async def test_create_showtime_and_seats_are_atomic(database, fail):
                 repository,
                 SeatRepository(session),
                 SeatHoldRepository(session),
+                OrderRepository(session),
+                TicketRepository(session),
             )
             await service.create(
                 ShowtimeCreate(
@@ -308,11 +316,13 @@ async def hold_setup(database):
             await session.execute(
                 update(ShowtimeSeat).where(ShowtimeSeat.showtime_id == show.id).values(hold_id=None)
             )
+            await session.execute(delete(Ticket).where(Ticket.showtime_id == show.id))
+            await session.execute(delete(Order).where(Order.showtime_id == show.id))
             await session.execute(delete(SeatHold).where(SeatHold.showtime_id == show.id))
             await session.execute(delete(User).where(User.id.in_([user.id for user in users])))
 
 
-def make_hold_service(session):
+def make_hold_service(session, ticket_repository=None):
     return ShowtimeService(
         ShowtimeRepository(session),
         FilmRepository(session),
@@ -320,6 +330,8 @@ def make_hold_service(session):
         ShowtimeSeatRepository(session),
         SeatRepository(session),
         SeatHoldRepository(session),
+        OrderRepository(session),
+        ticket_repository or TicketRepository(session),
     )
 
 
@@ -378,3 +390,69 @@ async def test_overlapping_holds_commit_only_one_group(hold_setup):
         assert (
             await session.scalars(select(SeatHold.id).where(SeatHold.showtime_id == showtime_id))
         ).all() == [winner.id]
+
+
+@pytest.mark.anyio
+async def test_concurrent_confirmation_creates_one_order_and_blocks_new_holds(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        hold = await make_hold_service(session).hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[:2], user_id=users[0]
+        )
+
+    async def confirm():
+        async with factory.begin() as session:
+            return await make_hold_service(session).confirm_hold(
+                showtime_id=showtime_id, hold_id=hold.id, user_id=users[0]
+            )
+
+    async with asyncio.timeout(10):
+        first, second = await asyncio.gather(confirm(), confirm())
+
+    assert first.id == second.id
+    assert first.user_id == users[0]
+    with pytest.raises(SeatHoldConflict):
+        async with factory.begin() as session:
+            await make_hold_service(session).hold_seats(
+                showtime_id=showtime_id, seat_ids=seat_ids[1:], user_id=users[1]
+            )
+
+    async with factory() as session:
+        assert (await session.scalars(select(Order.id).where(Order.hold_id == hold.id))).all() == [
+            first.id
+        ]
+        tickets = (await session.scalars(select(Ticket).where(Ticket.order_id == first.id))).all()
+        assert {ticket.showtime_seat_id: ticket.price_rub for ticket in tickets} == {
+            seat_id: 300 for seat_id in seat_ids[:2]
+        }
+        seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
+        assert all(seat.hold_id is None for seat in seats)
+
+
+@pytest.mark.anyio
+async def test_failed_ticket_write_rolls_back_order_and_keeps_hold(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        hold = await make_hold_service(session).hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[:2], user_id=users[0]
+        )
+
+    class FailingTicketRepository(TicketRepository):
+        async def add_tickets(self, tickets):
+            await super().add_tickets(tickets[:1])
+            tickets[1].price_rub = 0
+            return await super().add_tickets(tickets[1:])
+
+    with pytest.raises(IntegrityError) as error:
+        async with factory.begin() as session:
+            service = make_hold_service(session, FailingTicketRepository(session))
+            await service.confirm_hold(showtime_id=showtime_id, hold_id=hold.id, user_id=users[0])
+
+    assert error.value.driver_exception.constraint_name == "ck_tickets_price_positive"
+    async with factory() as session:
+        assert await session.scalar(select(Order.id).where(Order.hold_id == hold.id)) is None
+        assert (
+            await session.scalar(select(Ticket.id).where(Ticket.showtime_id == showtime_id)) is None
+        )
+        seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
+        assert [seat.hold_id for seat in seats] == [hold.id, hold.id, None]

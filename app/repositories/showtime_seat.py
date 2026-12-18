@@ -31,7 +31,17 @@ class ShowtimeSeatRepository:
             .order_by(ShowtimeSeat.id)
             .with_for_update()
         )
+        result = await self._session.scalars(stmt)
 
+        return list(result)
+
+    async def lock_by_hold_id(self, showtime_id: UUID, hold_id: UUID) -> list[ShowtimeSeat]:
+        stmt = (
+            select(ShowtimeSeat)
+            .where(ShowtimeSeat.showtime_id == showtime_id, ShowtimeSeat.hold_id == hold_id)
+            .order_by(ShowtimeSeat.id)
+            .with_for_update()
+        )
         result = await self._session.scalars(stmt)
 
         return list(result)

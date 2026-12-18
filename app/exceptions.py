@@ -60,3 +60,15 @@ class ShowtimeBookingClosed(Exception):
 
 class SeatHoldConflict(Exception):
     pass
+
+
+class SeatHoldNotFound(Exception):
+    pass
+
+
+class SeatHoldExpired(Exception):
+    pass
+
+
+class SeatHoldEmpty(Exception):
+    pass

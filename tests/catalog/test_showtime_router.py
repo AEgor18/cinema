@@ -13,7 +13,11 @@ from app.exceptions import (
     HallNotFound,
     InvalidShowtimeSchedule,
     SeatHoldConflict,
+    SeatHoldEmpty,
+    SeatHoldExpired,
+    SeatHoldNotFound,
     ShowtimeBookingClosed,
+    ShowtimeNotFound,
     ShowtimeOverlap,
 )
 from app.main import app
@@ -23,7 +27,7 @@ from app.models.user import UserRole
 
 @pytest.fixture
 def showtime_api(monkeypatch):
-    service = SimpleNamespace(create=AsyncMock(), hold_seats=AsyncMock())
+    service = SimpleNamespace(create=AsyncMock(), hold_seats=AsyncMock(), confirm_hold=AsyncMock())
     monkeypatch.setitem(app.dependency_overrides, get_showtime_service, lambda: service)
     monkeypatch.setitem(
         app.dependency_overrides,
@@ -267,3 +271,68 @@ def test_hold_maps_conflicts(showtime_api, error, detail):
 
     assert response.status_code == 409
     assert response.json() == {"detail": detail}
+
+
+def test_confirmation_returns_order_for_current_user(showtime_api, monkeypatch):
+    client, service = showtime_api
+    user_id, showtime_id, hold_id = uuid4(), uuid4(), uuid4()
+    monkeypatch.setitem(
+        app.dependency_overrides, get_current_user, lambda: SimpleNamespace(id=user_id)
+    )
+    order = SimpleNamespace(
+        id=uuid4(), showtime_id=showtime_id, hold_id=hold_id, created_at=datetime.now(UTC)
+    )
+    service.confirm_hold.return_value = order
+
+    response = client.post(f"/showtimes/{showtime_id}/holds/{hold_id}/confirm")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert datetime.fromisoformat(body.pop("created_at")) == order.created_at
+    assert body == {"id": str(order.id), "showtime_id": str(showtime_id), "hold_id": str(hold_id)}
+    service.confirm_hold.assert_awaited_once_with(
+        user_id=user_id, showtime_id=showtime_id, hold_id=hold_id
+    )
+
+
+@pytest.mark.parametrize(
+    "error,status_code,detail",
+    [
+        (SeatHoldNotFound, 404, "Seat hold not found"),
+        (ShowtimeNotFound, 404, "Showtime not found"),
+        (SeatHoldExpired, 409, "Seat hold expired"),
+        (SeatHoldEmpty, 409, "Seat hold has no seats"),
+        (ShowtimeBookingClosed, 409, "Showtime booking is closed"),
+    ],
+)
+def test_confirmation_maps_domain_errors(showtime_api, error, status_code, detail):
+    client, service = showtime_api
+    service.confirm_hold.side_effect = error
+
+    response = client.post(f"/showtimes/{uuid4()}/holds/{uuid4()}/confirm")
+
+    assert response.status_code == status_code
+    assert response.json() == {"detail": detail}
+
+
+def test_confirmation_requires_authentication(showtime_api, monkeypatch):
+    client, service = showtime_api
+    monkeypatch.delitem(app.dependency_overrides, get_current_user)
+
+    async def session():
+        yield SimpleNamespace()
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, session)
+    response = client.post(f"/showtimes/{uuid4()}/holds/{uuid4()}/confirm")
+
+    assert response.status_code == 401
+    service.confirm_hold.assert_not_awaited()
+
+
+@pytest.mark.parametrize("showtime_id,hold_id", [("invalid", uuid4()), (uuid4(), "invalid")])
+def test_confirmation_rejects_invalid_ids(showtime_api, showtime_id, hold_id):
+    client, service = showtime_api
+    response = client.post(f"/showtimes/{showtime_id}/holds/{hold_id}/confirm")
+
+    assert response.status_code == 422
+    service.confirm_hold.assert_not_awaited()

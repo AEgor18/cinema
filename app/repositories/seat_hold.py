@@ -21,3 +21,8 @@ class SeatHoldRepository:
         await self._session.flush()
 
         return hold
+
+    async def get_by_id_for_update(self, hold_id: UUID) -> SeatHold | None:
+        stmt = select(SeatHold).where(SeatHold.id == hold_id).with_for_update()
+
+        return await self._session.scalar(stmt)

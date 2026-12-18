@@ -9,6 +9,9 @@ from app.exceptions import (
     HallNotFound,
     InvalidShowtimeSchedule,
     SeatHoldConflict,
+    SeatHoldEmpty,
+    SeatHoldExpired,
+    SeatHoldNotFound,
     ShowtimeBookingClosed,
     ShowtimeNotFound,
     ShowtimeOverlap,
@@ -16,6 +19,7 @@ from app.exceptions import (
 )
 from app.models.showtime import Showtime
 from app.models.showtime_seat import ShowtimeSeat
+from app.schemas.order import OrderRead
 from app.schemas.seat_hold import SeatHoldRead
 from app.schemas.showtime import ShowtimeCreate, ShowtimeRead
 from app.schemas.showtime_seat import ShowtimeSeatRead
@@ -124,4 +128,50 @@ async def hold_seats(
         showtime_id=seat_hold.showtime_id,
         expires_at=seat_hold.expires_at,
         seat_ids=seat_ids,
+    )
+
+
+@router.post(
+    "/{showtime_id}/holds/{hold_id}/confirm",
+    response_model=OrderRead,
+    status_code=status.HTTP_200_OK,
+)
+async def confirm_hold(
+    user: CurrentUserDep, service: ShowtimeServiceDep, showtime_id: UUID, hold_id: UUID
+) -> OrderRead:
+    try:
+        order = await service.confirm_hold(
+            user_id=user.id, showtime_id=showtime_id, hold_id=hold_id
+        )
+    except SeatHoldNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Seat hold not found",
+        ) from exc
+    except ShowtimeNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Showtime not found",
+        ) from exc
+    except SeatHoldExpired as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Seat hold expired",
+        ) from exc
+    except SeatHoldEmpty as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Seat hold has no seats",
+        ) from exc
+    except ShowtimeBookingClosed as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Showtime booking is closed",
+        ) from exc
+
+    return OrderRead(
+        id=order.id,
+        showtime_id=order.showtime_id,
+        hold_id=order.hold_id,
+        created_at=order.created_at,
     )
