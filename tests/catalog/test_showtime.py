@@ -4,13 +4,16 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
+from httpx2 import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from sqlalchemy import delete, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from app.core.db import make_engine, make_session_factory
+from app.dependencies import get_current_user
 from app.exceptions import SeatHoldConflict
+from app.main import app
 from app.models.film import Film
 from app.models.hall import Hall
 from app.models.order import Order
@@ -30,6 +33,74 @@ from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.repositories.ticket import TicketRepository
 from app.schemas.showtime import ShowtimeCreate
 from app.services.showtime import ShowtimeService
+
+
+@pytest.fixture
+async def order_api(hold_setup, monkeypatch):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        service = make_hold_service(session)
+        orders = []
+        for selected in (list(reversed(seat_ids[:2])), seat_ids[2:]):
+            hold = await service.hold_seats(
+                showtime_id=showtime_id, seat_ids=selected, user_id=users[0]
+            )
+            orders.append(
+                await service.confirm_hold(
+                    showtime_id=showtime_id, hold_id=hold.id, user_id=users[0]
+                )
+            )
+
+    def authenticate(user_id):
+        monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: User(id=user_id))
+
+    authenticate(users[0])
+    monkeypatch.setattr(app.state, "session_factory", factory, raising=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client, orders, seat_ids, users, authenticate
+
+
+@pytest.mark.anyio
+async def test_order_details_returns_all_tickets_in_seat_order(order_api):
+    client, orders, seat_ids, _, _ = order_api
+    response = await client.get(f"/orders/{orders[0].id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["order_id"] == str(orders[0].id)
+    assert [
+        (
+            ticket["showtime_seat_id"],
+            ticket["row_number"],
+            ticket["seat_number"],
+            ticket["price_rub"],
+        )
+        for ticket in body["tickets"]
+    ] == [(str(seat_ids[0]), 1, 1, 300), (str(seat_ids[1]), 1, 2, 300)]
+
+
+@pytest.mark.anyio
+async def test_foreign_order_is_indistinguishable_from_missing_order(order_api):
+    client, orders, _, users, authenticate = order_api
+    authenticate(users[1])
+    foreign = await client.get(f"/orders/{orders[0].id}")
+    missing = await client.get(f"/orders/{uuid4()}")
+    history = await client.get("/orders")
+
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.json() == missing.json() == {"detail": "Order not found"}
+    assert history.status_code == 200
+    assert history.json() == []
+
+
+@pytest.mark.anyio
+async def test_order_history_paginates_orders_with_multiple_tickets(order_api):
+    client, orders, _, _, _ = order_api
+    expected = sorted(orders, key=lambda order: (order.created_at, order.id), reverse=True)
+    for offset, order in enumerate(expected):
+        response = await client.get("/orders", params={"limit": 1, "offset": offset})
+        assert response.status_code == 200
+        assert [item["id"] for item in response.json()] == [str(order.id)]
 
 
 @pytest.mark.anyio

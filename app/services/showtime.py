@@ -8,6 +8,7 @@ from app.exceptions import (
     HallNotFound,
     InvalidShowtimeRange,
     InvalidShowtimeSchedule,
+    OrderNotFound,
     SeatHoldConflict,
     SeatHoldEmpty,
     SeatHoldExpired,
@@ -30,8 +31,10 @@ from app.repositories.seat_hold import SeatHoldRepository
 from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.repositories.ticket import TicketRepository
+from app.schemas.order import FullOrderRead
 from app.schemas.showtime import ShowtimeCreate
 from app.schemas.showtime_seat import ShowtimeSeatRead
+from app.schemas.ticket import TicketRead
 
 
 class ShowtimeService:
@@ -269,3 +272,34 @@ class ShowtimeService:
             )
             for seat, availability in seats
         ]
+
+    async def get_orders(self, user_id: UUID, limit: int, offset: int) -> list[Order]:
+        return await self._order_repository.get_orders(user_id, limit, offset)
+
+    async def get_order_by_id(self, user_id: UUID, order_id: UUID) -> FullOrderRead:
+        order = await self._order_repository.get_order_by_id(user_id, order_id)
+
+        if order is None:
+            raise OrderNotFound
+
+        tickets = await self._ticket_repository.get_tickets(order_id)
+
+        return FullOrderRead(
+            order_id=order.id,
+            showtime_id=order.showtime_id,
+            hold_id=order.hold_id,
+            created_at=order.created_at,
+            tickets=[
+                TicketRead(
+                    id=ticket.id,
+                    order_id=ticket.order_id,
+                    showtime_seat_id=ticket.showtime_seat_id,
+                    showtime_id=ticket.showtime_id,
+                    price_rub=ticket.price_rub,
+                    created_at=ticket.created_at,
+                    row_number=row_number,
+                    seat_number=seat_number,
+                )
+                for ticket, row_number, seat_number in tickets
+            ],
+        )

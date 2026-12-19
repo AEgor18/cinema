@@ -72,3 +72,7 @@ class SeatHoldExpired(Exception):
 
 class SeatHoldEmpty(Exception):
     pass
+
+
+class OrderNotFound(Exception):
+    pass
