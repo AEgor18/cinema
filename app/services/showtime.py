@@ -1,8 +1,9 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from app.exceptions import (
+    AgeConflict,
     EmptyHall,
     FilmNotFound,
     HallNotFound,
@@ -24,7 +25,7 @@ from app.models.seat_hold import SeatHold
 from app.models.showtime import Showtime, ShowtimeStatus
 from app.models.showtime_seat import ShowtimeSeat
 from app.models.ticket import Ticket
-from app.repositories.films import FilmRepository
+from app.repositories.film import FilmRepository
 from app.repositories.hall import HallRepository
 from app.repositories.order import OrderRepository
 from app.repositories.seat import SeatRepository
@@ -36,6 +37,7 @@ from app.schemas.order import FullOrderRead
 from app.schemas.showtime import ShowtimeCreate
 from app.schemas.showtime_seat import ShowtimeSeatRead
 from app.schemas.ticket import TicketRead
+from app.utils.age import get_age
 
 
 class ShowtimeService:
@@ -58,6 +60,18 @@ class ShowtimeService:
         self._seat_hold_repository = seat_hold_repository
         self._order_repository = order_repository
         self._ticket_repository = ticket_repository
+
+    async def check_age(self, film_id: UUID, user_birthdate: date, event_date: datetime) -> None:
+        film = await self._film_repository.get_by_id(film_id)
+
+        if film is None:
+            raise FilmNotFound
+
+        date = event_date.astimezone(ZoneInfo("Europe/Moscow")).date()
+        age = get_age(user_birthdate, date)
+
+        if age < film.minimum_age:
+            raise AgeConflict
 
     async def create(self, data: ShowtimeCreate) -> Showtime:
         film = await self._film_repository.get_active_by_id(data.film_id)
@@ -161,11 +175,7 @@ class ShowtimeService:
         return seats
 
     async def hold_seats(
-        self,
-        *,
-        user_id: UUID,
-        showtime_id: UUID,
-        seat_ids: list[UUID],
+        self, *, user_id: UUID, showtime_id: UUID, seat_ids: list[UUID], user_birthdate: date
     ) -> SeatHold:
         seats = await self.lock_seats(showtime_id, seat_ids)
         if await self._ticket_repository.has_tickets_for_seats(list(seat.id for seat in seats)):
@@ -193,6 +203,8 @@ class ShowtimeService:
             if hold.expires_at > now:
                 raise SeatHoldConflict
 
+        await self.check_age(showtime.film_id, user_birthdate, showtime.starts_at)
+
         seat_hold = await self._seat_hold_repository.add_hold(
             SeatHold(
                 user_id=user_id,
@@ -207,7 +219,9 @@ class ShowtimeService:
 
         return seat_hold
 
-    async def confirm_hold(self, *, user_id: UUID, showtime_id: UUID, hold_id: UUID) -> Order:
+    async def confirm_hold(
+        self, *, user_id: UUID, showtime_id: UUID, hold_id: UUID, user_birthdate: date
+    ) -> Order:
         seat_hold = await self._seat_hold_repository.get_by_id_for_update(hold_id)
 
         if (
@@ -232,6 +246,8 @@ class ShowtimeService:
             raise SeatHoldExpired
         if not showtime_seats:
             raise SeatHoldEmpty
+
+        await self.check_age(showtime.film_id, user_birthdate, showtime.starts_at)
 
         created_order = await self._order_repository.add_order(
             Order(user_id=user_id, showtime_id=showtime_id, hold_id=hold_id)

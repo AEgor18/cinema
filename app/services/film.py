@@ -3,7 +3,7 @@ from uuid import UUID
 from app.adapters.s3_storage import ObjectContent, S3ObjectStorage
 from app.exceptions import FilmNotFound
 from app.models.film import Film
-from app.repositories.films import FilmRepository
+from app.repositories.film import FilmRepository
 
 
 class FilmService:

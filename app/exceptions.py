@@ -80,3 +80,7 @@ class OrderNotFound(Exception):
 
 class SeatHoldAlreadyConfirmed(Exception):
     pass
+
+
+class AgeConflict(Exception):
+    pass

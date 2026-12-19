@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, status
 
 from app.dependencies import CurrentAdminDep, CurrentUserDep, ShowtimeServiceDep
 from app.exceptions import (
+    AgeConflict,
     EmptyHall,
     FilmNotFound,
     HallNotFound,
@@ -100,7 +101,10 @@ async def hold_seats(
 ) -> SeatHoldRead:
     try:
         seat_hold = await service.hold_seats(
-            user_id=user.id, showtime_id=showtime_id, seat_ids=seat_ids
+            user_id=user.id,
+            showtime_id=showtime_id,
+            seat_ids=seat_ids,
+            user_birthdate=user.birth_date,
         )
     except ShowtimeNotFound as exc:
         raise HTTPException(
@@ -122,6 +126,11 @@ async def hold_seats(
             status_code=status.HTTP_409_CONFLICT,
             detail="One or more seats is booked",
         ) from exc
+    except AgeConflict as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Film has an age limit",
+        ) from exc
 
     return SeatHoldRead(
         id=seat_hold.id,
@@ -141,7 +150,10 @@ async def confirm_hold(
 ) -> OrderRead:
     try:
         order = await service.confirm_hold(
-            user_id=user.id, showtime_id=showtime_id, hold_id=hold_id
+            user_id=user.id,
+            showtime_id=showtime_id,
+            hold_id=hold_id,
+            user_birthdate=user.birth_date,
         )
     except SeatHoldNotFound as exc:
         raise HTTPException(
@@ -167,6 +179,11 @@ async def confirm_hold(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Showtime booking is closed",
+        ) from exc
+    except AgeConflict as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Film has an age limit",
         ) from exc
 
     return OrderRead(

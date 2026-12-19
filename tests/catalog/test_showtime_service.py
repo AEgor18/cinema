@@ -1,5 +1,5 @@
 import asyncio
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from app.exceptions import (
+    AgeConflict,
     EmptyHall,
     FilmNotFound,
     HallNotFound,
@@ -18,6 +19,20 @@ from app.schemas.showtime import ShowtimeCreate
 from app.services.showtime import ShowtimeService
 
 MOSCOW = timezone(timedelta(hours=3))
+
+
+def test_age_check_uses_moscow_date_at_midnight(setup_service):
+    service, _, films, _ = setup_service
+    films.get_by_id = AsyncMock(return_value=SimpleNamespace(minimum_age=18))
+    film_id = uuid4()
+    birth_date = date(2012, 1, 2)
+    midnight_in_moscow = datetime(2030, 1, 1, 21, tzinfo=UTC)
+
+    with pytest.raises(AgeConflict):
+        asyncio.run(
+            service.check_age(film_id, birth_date, midnight_in_moscow - timedelta(seconds=1))
+        )
+    asyncio.run(service.check_age(film_id, birth_date, midnight_in_moscow))
 
 
 @pytest.fixture
