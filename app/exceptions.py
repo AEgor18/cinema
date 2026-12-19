@@ -76,3 +76,7 @@ class SeatHoldEmpty(Exception):
 
 class OrderNotFound(Exception):
     pass
+
+
+class SeatHoldAlreadyConfirmed(Exception):
+    pass
