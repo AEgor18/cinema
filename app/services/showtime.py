@@ -9,6 +9,7 @@ from app.exceptions import (
     InvalidShowtimeRange,
     InvalidShowtimeSchedule,
     OrderNotFound,
+    SeatHoldAlreadyConfirmed,
     SeatHoldConflict,
     SeatHoldEmpty,
     SeatHoldExpired,
@@ -303,3 +304,23 @@ class ShowtimeService:
                 for ticket, row_number, seat_number in tickets
             ],
         )
+
+    async def cancel_hold(self, *, user_id: UUID, showtime_id: UUID, hold_id: UUID) -> None:
+        seat_hold = await self._seat_hold_repository.get_by_id_for_update(hold_id)
+
+        if (
+            seat_hold is None
+            or seat_hold.user_id != user_id
+            or seat_hold.showtime_id != showtime_id
+        ):
+            raise SeatHoldNotFound
+
+        order = await self._order_repository.get_by_hold_id(hold_id)
+
+        if order is not None:
+            raise SeatHoldAlreadyConfirmed
+
+        seats = await self._showtime_seat_repository.lock_by_hold_id(showtime_id, hold_id)
+
+        for seat in seats:
+            seat.hold_id = None

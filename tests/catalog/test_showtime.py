@@ -568,3 +568,133 @@ async def test_seat_availability_keeps_all_seats_when_sales_are_closed(hold_setu
 
     assert [seat.id for seat in seats] == seat_ids
     assert [seat.is_available for seat in seats] == [False, False, False]
+
+
+@pytest.fixture
+async def cancel_api(hold_setup, monkeypatch):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        hold = await make_hold_service(session).hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[:2], user_id=users[0]
+        )
+
+    current_user = User(id=users[0])
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: current_user)
+    monkeypatch.setattr(app.state, "session_factory", factory, raising=False)
+    path = f"/showtimes/{showtime_id}/holds/{hold.id}"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client, path, hold, current_user
+
+
+@pytest.mark.anyio
+async def test_cancel_hold_releases_only_its_seats_and_is_idempotent(cancel_api, hold_setup):
+    client, path, hold, _ = cancel_api
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        other_hold = await make_hold_service(session).hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[2:], user_id=users[1]
+        )
+
+    for _ in range(2):
+        response = await client.delete(path)
+        assert response.status_code == 204
+        assert response.content == b""
+
+    confirmation = await client.post(f"{path}/confirm")
+    assert confirmation.status_code == 409
+    assert confirmation.json() == {"detail": "Seat hold has no seats"}
+    async with factory() as session:
+        seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
+        assert [seat.hold_id for seat in seats] == [None, None, other_hold.id]
+        assert await session.get(SeatHold, hold.id) is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["foreign", "wrong_showtime", "missing", "anonymous", "invalid"])
+async def test_cancel_hold_rejects_invalid_requests_without_releasing_seats(
+    cancel_api, hold_setup, monkeypatch, case
+):
+    client, path, hold, current_user = cancel_api
+    factory, showtime_id, _, users = hold_setup
+    if case == "foreign":
+        current_user.id = users[1]
+    elif case == "wrong_showtime":
+        path = f"/showtimes/{uuid4()}/holds/{hold.id}"
+    elif case == "missing":
+        path = f"/showtimes/{showtime_id}/holds/{uuid4()}"
+    elif case == "anonymous":
+        monkeypatch.delitem(app.dependency_overrides, get_current_user)
+    else:
+        path = f"/showtimes/{showtime_id}/holds/invalid"
+
+    response = await client.delete(path)
+
+    assert response.status_code == {"anonymous": 401, "invalid": 422}.get(case, 404)
+    if response.status_code == 404:
+        assert response.json() == {"detail": "Seat hold not found"}
+    async with factory() as session:
+        seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
+        assert [seat.hold_id for seat in seats] == [hold.id, hold.id, None]
+
+
+@pytest.mark.anyio
+async def test_cancel_expired_hold_preserves_seat_reassigned_to_another_user(
+    cancel_api, hold_setup
+):
+    client, path, hold, _ = cancel_api
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        expired = await session.get(SeatHold, hold.id)
+        now = datetime.now(UTC)
+        expired.created_at = now - timedelta(minutes=11)
+        expired.expires_at = now - timedelta(minutes=1)
+
+    async with factory.begin() as session:
+        replacement = await make_hold_service(session).hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[1:2], user_id=users[1]
+        )
+
+    assert (await client.delete(path)).status_code == 204
+    async with factory() as session:
+        seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
+        assert [seat.hold_id for seat in seats] == [None, replacement.id, None]
+
+
+@pytest.mark.anyio
+async def test_cancel_confirmed_hold_preserves_purchase(cancel_api):
+    client, path, _, _ = cancel_api
+    original = await client.post(f"{path}/confirm")
+    assert original.status_code == 200
+
+    cancellation = await client.delete(path)
+    assert cancellation.status_code == 409
+    assert cancellation.json() == {"detail": "Seat hold is already confirmed"}
+    assert (await client.post(f"{path}/confirm")).json() == original.json()
+
+
+@pytest.mark.anyio
+async def test_cancel_and_confirm_allow_only_one_outcome(cancel_api, hold_setup):
+    client, path, hold, _ = cancel_api
+    factory, showtime_id, seat_ids, _ = hold_setup
+    async with asyncio.timeout(10):
+        cancellation, confirmation = await asyncio.gather(
+            client.delete(path), client.post(f"{path}/confirm")
+        )
+
+    outcome = (cancellation.status_code, confirmation.status_code)
+    assert outcome in {(204, 409), (409, 200)}
+    async with factory() as session:
+        order = await OrderRepository(session).get_by_hold_id(hold.id)
+        tickets = (
+            await session.scalars(select(Ticket).where(Ticket.showtime_id == showtime_id))
+        ).all()
+        seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
+        assert all(seat.hold_id is None for seat in seats)
+        if outcome == (204, 409):
+            assert confirmation.json() == {"detail": "Seat hold has no seats"}
+            assert order is None
+            assert tickets == []
+        else:
+            assert cancellation.json() == {"detail": "Seat hold is already confirmed"}
+            assert str(order.id) == confirmation.json()["id"]
+            assert {ticket.showtime_seat_id for ticket in tickets} == set(seat_ids[:2])

@@ -8,6 +8,7 @@ from app.exceptions import (
     FilmNotFound,
     HallNotFound,
     InvalidShowtimeSchedule,
+    SeatHoldAlreadyConfirmed,
     SeatHoldConflict,
     SeatHoldEmpty,
     SeatHoldExpired,
@@ -174,3 +175,21 @@ async def confirm_hold(
         hold_id=order.hold_id,
         created_at=order.created_at,
     )
+
+
+@router.delete("/{showtime_id}/holds/{hold_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def cancel_hold(
+    user: CurrentUserDep, service: ShowtimeServiceDep, showtime_id: UUID, hold_id: UUID
+) -> None:
+    try:
+        await service.cancel_hold(user_id=user.id, showtime_id=showtime_id, hold_id=hold_id)
+    except SeatHoldNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Seat hold not found",
+        ) from exc
+    except SeatHoldAlreadyConfirmed as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Seat hold is already confirmed",
+        ) from exc
