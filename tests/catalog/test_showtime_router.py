@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.dependencies import get_current_user, get_session, get_showtime_service
 from app.exceptions import (
+    AgeConflict,
     EmptyHall,
     FilmNotFound,
     HallNotFound,
@@ -24,6 +25,8 @@ from app.main import app
 from app.models.showtime import Showtime, ShowtimeStatus
 from app.models.user import UserRole
 
+BIRTH_DATE = date(1990, 1, 1)
+
 
 @pytest.fixture
 def showtime_api(monkeypatch):
@@ -32,7 +35,7 @@ def showtime_api(monkeypatch):
     monkeypatch.setitem(
         app.dependency_overrides,
         get_current_user,
-        lambda: SimpleNamespace(id=uuid4(), role=UserRole.ADMIN),
+        lambda: SimpleNamespace(id=uuid4(), role=UserRole.ADMIN, birth_date=BIRTH_DATE),
     )
     client = TestClient(app)
     try:
@@ -226,7 +229,7 @@ def test_hold_returns_created_hold_for_authenticated_user(showtime_api, monkeypa
     monkeypatch.setitem(
         app.dependency_overrides,
         get_current_user,
-        lambda: SimpleNamespace(id=user_id, role=UserRole.USER),
+        lambda: SimpleNamespace(id=user_id, role=UserRole.USER, birth_date=BIRTH_DATE),
     )
     hold = SimpleNamespace(id=uuid4(), showtime_id=showtime_id, expires_at=datetime.now(UTC))
     service.hold_seats.return_value = hold
@@ -243,7 +246,7 @@ def test_hold_returns_created_hold_for_authenticated_user(showtime_api, monkeypa
     }
     assert datetime.fromisoformat(body["expires_at"]) == hold.expires_at
     service.hold_seats.assert_awaited_once_with(
-        user_id=user_id, showtime_id=showtime_id, seat_ids=[seat_id]
+        user_id=user_id, showtime_id=showtime_id, seat_ids=[seat_id], user_birthdate=BIRTH_DATE
     )
 
 
@@ -252,6 +255,7 @@ def test_hold_returns_created_hold_for_authenticated_user(showtime_api, monkeypa
     [
         (ShowtimeBookingClosed, "Time for booking expired"),
         (SeatHoldConflict, "One or more seats is booked"),
+        (AgeConflict, "Film has an age limit"),
     ],
 )
 def test_hold_maps_conflicts(showtime_api, error, detail):
@@ -268,7 +272,9 @@ def test_confirmation_returns_order_for_current_user(showtime_api, monkeypatch):
     client, service = showtime_api
     user_id, showtime_id, hold_id = uuid4(), uuid4(), uuid4()
     monkeypatch.setitem(
-        app.dependency_overrides, get_current_user, lambda: SimpleNamespace(id=user_id)
+        app.dependency_overrides,
+        get_current_user,
+        lambda: SimpleNamespace(id=user_id, birth_date=BIRTH_DATE),
     )
     order = SimpleNamespace(
         id=uuid4(), showtime_id=showtime_id, hold_id=hold_id, created_at=datetime.now(UTC)
@@ -282,7 +288,7 @@ def test_confirmation_returns_order_for_current_user(showtime_api, monkeypatch):
     assert datetime.fromisoformat(body.pop("created_at")) == order.created_at
     assert body == {"id": str(order.id), "showtime_id": str(showtime_id), "hold_id": str(hold_id)}
     service.confirm_hold.assert_awaited_once_with(
-        user_id=user_id, showtime_id=showtime_id, hold_id=hold_id
+        user_id=user_id, showtime_id=showtime_id, hold_id=hold_id, user_birthdate=BIRTH_DATE
     )
 
 
@@ -293,6 +299,7 @@ def test_confirmation_returns_order_for_current_user(showtime_api, monkeypatch):
         (ShowtimeNotFound, 404, "Showtime not found"),
         (SeatHoldExpired, 409, "Seat hold expired"),
         (SeatHoldEmpty, 409, "Seat hold has no seats"),
+        (AgeConflict, 409, "Film has an age limit"),
         (ShowtimeBookingClosed, 409, "Showtime booking is closed"),
     ],
 )

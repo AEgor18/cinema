@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.db import make_engine, make_session_factory
 from app.dependencies import get_current_user
-from app.exceptions import SeatHoldConflict
+from app.exceptions import AgeConflict, SeatHoldConflict
 from app.main import app
 from app.models.film import Film
 from app.models.hall import Hall
@@ -23,7 +23,7 @@ from app.models.showtime import Showtime, ShowtimeStatus
 from app.models.showtime_seat import ShowtimeSeat
 from app.models.ticket import Ticket
 from app.models.user import User
-from app.repositories.films import FilmRepository
+from app.repositories.film import FilmRepository
 from app.repositories.hall import HallRepository
 from app.repositories.order import OrderRepository
 from app.repositories.seat import SeatRepository
@@ -34,6 +34,8 @@ from app.repositories.ticket import TicketRepository
 from app.schemas.showtime import ShowtimeCreate
 from app.services.showtime import ShowtimeService
 
+ADULT_BIRTH_DATE = date(1990, 1, 1)
+
 
 @pytest.fixture
 async def order_api(hold_setup, monkeypatch):
@@ -43,16 +45,26 @@ async def order_api(hold_setup, monkeypatch):
         orders = []
         for selected in (list(reversed(seat_ids[:2])), seat_ids[2:]):
             hold = await service.hold_seats(
-                showtime_id=showtime_id, seat_ids=selected, user_id=users[0]
+                showtime_id=showtime_id,
+                seat_ids=selected,
+                user_id=users[0],
+                user_birthdate=ADULT_BIRTH_DATE,
             )
             orders.append(
                 await service.confirm_hold(
-                    showtime_id=showtime_id, hold_id=hold.id, user_id=users[0]
+                    showtime_id=showtime_id,
+                    hold_id=hold.id,
+                    user_id=users[0],
+                    user_birthdate=ADULT_BIRTH_DATE,
                 )
             )
 
     def authenticate(user_id):
-        monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: User(id=user_id))
+        monkeypatch.setitem(
+            app.dependency_overrides,
+            get_current_user,
+            lambda: User(id=user_id, birth_date=ADULT_BIRTH_DATE),
+        )
 
     authenticate(users[0])
     monkeypatch.setattr(app.state, "session_factory", factory, raising=False)
@@ -357,7 +369,7 @@ async def hold_setup(database):
             username=uuid4().hex,
             email=f"{uuid4().hex}@example.test",
             password_hash="test",
-            birth_date=date(1990, 1, 1),
+            birth_date=ADULT_BIRTH_DATE,
         )
         for _ in range(2)
     ]
@@ -411,7 +423,10 @@ async def test_hold_replaces_expired_hold(hold_setup):
     factory, showtime_id, seat_ids, users = hold_setup
     async with factory.begin() as session:
         old_hold = await make_hold_service(session).hold_seats(
-            showtime_id=showtime_id, seat_ids=seat_ids[:2], user_id=users[0]
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[:2],
+            user_id=users[0],
+            user_birthdate=ADULT_BIRTH_DATE,
         )
         assert old_hold.expires_at - old_hold.created_at == timedelta(minutes=10)
         now = datetime.now(UTC)
@@ -420,7 +435,10 @@ async def test_hold_replaces_expired_hold(hold_setup):
 
     async with factory.begin() as session:
         new_hold = await make_hold_service(session).hold_seats(
-            showtime_id=showtime_id, seat_ids=seat_ids[1:], user_id=users[1]
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[1:],
+            user_id=users[1],
+            user_birthdate=ADULT_BIRTH_DATE,
         )
 
     async with factory() as session:
@@ -437,7 +455,10 @@ async def test_overlapping_holds_commit_only_one_group(hold_setup):
         try:
             async with factory.begin() as session:
                 return await make_hold_service(session).hold_seats(
-                    showtime_id=showtime_id, seat_ids=selection, user_id=user_id
+                    showtime_id=showtime_id,
+                    seat_ids=selection,
+                    user_id=user_id,
+                    user_birthdate=ADULT_BIRTH_DATE,
                 )
         except SeatHoldConflict:
             return None
@@ -468,13 +489,19 @@ async def test_concurrent_confirmation_creates_one_order_and_blocks_new_holds(ho
     factory, showtime_id, seat_ids, users = hold_setup
     async with factory.begin() as session:
         hold = await make_hold_service(session).hold_seats(
-            showtime_id=showtime_id, seat_ids=seat_ids[:2], user_id=users[0]
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[:2],
+            user_id=users[0],
+            user_birthdate=ADULT_BIRTH_DATE,
         )
 
     async def confirm():
         async with factory.begin() as session:
             return await make_hold_service(session).confirm_hold(
-                showtime_id=showtime_id, hold_id=hold.id, user_id=users[0]
+                showtime_id=showtime_id,
+                hold_id=hold.id,
+                user_id=users[0],
+                user_birthdate=ADULT_BIRTH_DATE,
             )
 
     async with asyncio.timeout(10):
@@ -485,7 +512,10 @@ async def test_concurrent_confirmation_creates_one_order_and_blocks_new_holds(ho
     with pytest.raises(SeatHoldConflict):
         async with factory.begin() as session:
             await make_hold_service(session).hold_seats(
-                showtime_id=showtime_id, seat_ids=seat_ids[1:], user_id=users[1]
+                showtime_id=showtime_id,
+                seat_ids=seat_ids[1:],
+                user_id=users[1],
+                user_birthdate=ADULT_BIRTH_DATE,
             )
 
     async with factory() as session:
@@ -505,7 +535,10 @@ async def test_failed_ticket_write_rolls_back_order_and_keeps_hold(hold_setup):
     factory, showtime_id, seat_ids, users = hold_setup
     async with factory.begin() as session:
         hold = await make_hold_service(session).hold_seats(
-            showtime_id=showtime_id, seat_ids=seat_ids[:2], user_id=users[0]
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[:2],
+            user_id=users[0],
+            user_birthdate=ADULT_BIRTH_DATE,
         )
 
     class FailingTicketRepository(TicketRepository):
@@ -517,7 +550,12 @@ async def test_failed_ticket_write_rolls_back_order_and_keeps_hold(hold_setup):
     with pytest.raises(IntegrityError) as error:
         async with factory.begin() as session:
             service = make_hold_service(session, FailingTicketRepository(session))
-            await service.confirm_hold(showtime_id=showtime_id, hold_id=hold.id, user_id=users[0])
+            await service.confirm_hold(
+                showtime_id=showtime_id,
+                hold_id=hold.id,
+                user_id=users[0],
+                user_birthdate=ADULT_BIRTH_DATE,
+            )
 
     assert error.value.driver_exception.constraint_name == "ck_tickets_price_positive"
     async with factory() as session:
@@ -535,11 +573,22 @@ async def test_seat_availability_distinguishes_sold_held_and_free_seats(hold_set
     async with factory.begin() as session:
         service = make_hold_service(session)
         sold = await service.hold_seats(
-            showtime_id=showtime_id, seat_ids=seat_ids[:1], user_id=users[0]
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[:1],
+            user_id=users[0],
+            user_birthdate=ADULT_BIRTH_DATE,
         )
-        await service.confirm_hold(showtime_id=showtime_id, hold_id=sold.id, user_id=users[0])
+        await service.confirm_hold(
+            showtime_id=showtime_id,
+            hold_id=sold.id,
+            user_id=users[0],
+            user_birthdate=ADULT_BIRTH_DATE,
+        )
         held = await service.hold_seats(
-            showtime_id=showtime_id, seat_ids=seat_ids[1:2], user_id=users[1]
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[1:2],
+            user_id=users[1],
+            user_birthdate=ADULT_BIRTH_DATE,
         )
 
     async with factory() as session:
@@ -575,10 +624,13 @@ async def cancel_api(hold_setup, monkeypatch):
     factory, showtime_id, seat_ids, users = hold_setup
     async with factory.begin() as session:
         hold = await make_hold_service(session).hold_seats(
-            showtime_id=showtime_id, seat_ids=seat_ids[:2], user_id=users[0]
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[:2],
+            user_id=users[0],
+            user_birthdate=ADULT_BIRTH_DATE,
         )
 
-    current_user = User(id=users[0])
+    current_user = User(id=users[0], birth_date=ADULT_BIRTH_DATE)
     monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: current_user)
     monkeypatch.setattr(app.state, "session_factory", factory, raising=False)
     path = f"/showtimes/{showtime_id}/holds/{hold.id}"
@@ -592,7 +644,10 @@ async def test_cancel_hold_releases_only_its_seats_and_is_idempotent(cancel_api,
     factory, showtime_id, seat_ids, users = hold_setup
     async with factory.begin() as session:
         other_hold = await make_hold_service(session).hold_seats(
-            showtime_id=showtime_id, seat_ids=seat_ids[2:], user_id=users[1]
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[2:],
+            user_id=users[1],
+            user_birthdate=ADULT_BIRTH_DATE,
         )
 
     for _ in range(2):
@@ -651,7 +706,10 @@ async def test_cancel_expired_hold_preserves_seat_reassigned_to_another_user(
 
     async with factory.begin() as session:
         replacement = await make_hold_service(session).hold_seats(
-            showtime_id=showtime_id, seat_ids=seat_ids[1:2], user_id=users[1]
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[1:2],
+            user_id=users[1],
+            user_birthdate=ADULT_BIRTH_DATE,
         )
 
     assert (await client.delete(path)).status_code == 204
@@ -698,3 +756,56 @@ async def test_cancel_and_confirm_allow_only_one_outcome(cancel_api, hold_setup)
             assert cancellation.json() == {"detail": "Seat hold is already confirmed"}
             assert str(order.id) == confirmation.json()["id"]
             assert {ticket.showtime_seat_id for ticket in tickets} == set(seat_ids[:2])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["hold", "confirm"])
+async def test_age_limit_rejects_day_before_birthday_and_accepts_birthday(hold_setup, stage):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        showtime = await session.get(Showtime, showtime_id)
+        event_date = showtime.starts_at.astimezone(MOSCOW).date()
+        birthday = event_date.replace(year=event_date.year - 18, day=1)
+        birthday += timedelta(days=event_date.day - 1)
+        underage = birthday + timedelta(days=1)
+        film = await session.get(Film, showtime.film_id)
+        film.minimum_age = 18
+        service = make_hold_service(session)
+
+        if stage == "hold":
+            with pytest.raises(AgeConflict):
+                await service.hold_seats(
+                    showtime_id=showtime_id,
+                    seat_ids=seat_ids[:1],
+                    user_id=users[0],
+                    user_birthdate=underage,
+                )
+            assert (
+                await session.scalar(select(SeatHold.id).where(SeatHold.showtime_id == showtime_id))
+                is None
+            )
+
+        hold = await service.hold_seats(
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[:1],
+            user_id=users[0],
+            user_birthdate=birthday,
+        )
+
+    if stage == "confirm":
+        with pytest.raises(AgeConflict):
+            async with factory.begin() as session:
+                await make_hold_service(session).confirm_hold(
+                    showtime_id=showtime_id,
+                    hold_id=hold.id,
+                    user_id=users[0],
+                    user_birthdate=underage,
+                )
+        async with factory.begin() as session:
+            assert await OrderRepository(session).get_by_hold_id(hold.id) is None
+            await make_hold_service(session).confirm_hold(
+                showtime_id=showtime_id,
+                hold_id=hold.id,
+                user_id=users[0],
+                user_birthdate=birthday,
+            )

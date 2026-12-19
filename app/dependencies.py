@@ -14,7 +14,7 @@ from app.models.user import User, UserRole, UserStatus
 from app.repositories.auth_session import AuthSessionRepository
 from app.repositories.email_verification_outbox import EmailVerificationOutboxRepository
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
-from app.repositories.films import FilmRepository
+from app.repositories.film import FilmRepository
 from app.repositories.hall import HallRepository
 from app.repositories.order import OrderRepository
 from app.repositories.seat import SeatRepository

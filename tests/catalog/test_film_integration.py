@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import make_engine, make_session_factory
 from app.models.film import Film
-from app.repositories.films import FilmRepository
+from app.repositories.film import FilmRepository
 
 pytestmark = pytest.mark.anyio
 
