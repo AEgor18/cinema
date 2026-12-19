@@ -16,10 +16,12 @@ from app.repositories.email_verification_outbox import EmailVerificationOutboxRe
 from app.repositories.email_verification_token import EmailVerificationTokenRepository
 from app.repositories.films import FilmRepository
 from app.repositories.hall import HallRepository
+from app.repositories.order import OrderRepository
 from app.repositories.seat import SeatRepository
 from app.repositories.seat_hold import SeatHoldRepository
 from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
+from app.repositories.ticket import TicketRepository
 from app.repositories.user import UserRepository
 from app.services.auth_session import AuthSessionService
 from app.services.email_confirmation import EmailConfirmationService
@@ -156,6 +158,8 @@ def get_showtime_service(session: SessionDep) -> ShowtimeService:
         ShowtimeSeatRepository(session),
         SeatRepository(session),
         SeatHoldRepository(session),
+        OrderRepository(session),
+        TicketRepository(session),
     )
 
 

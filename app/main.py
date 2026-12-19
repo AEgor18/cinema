@@ -10,6 +10,7 @@ from app.core.db import make_engine, make_session_factory
 from app.routers.auth import router as auth_router
 from app.routers.film import router as film_router
 from app.routers.hall import router as hall_router
+from app.routers.order import router as order_router
 from app.routers.showtime import router as showtime_router
 from app.routers.user import router as user_router
 
@@ -45,6 +46,7 @@ app.include_router(auth_router)
 app.include_router(film_router)
 app.include_router(hall_router)
 app.include_router(showtime_router)
+app.include_router(order_router)
 
 
 @app.get("/health", status_code=status.HTTP_200_OK)

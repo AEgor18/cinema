@@ -4,28 +4,103 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
+from httpx2 import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from sqlalchemy import delete, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from app.core.db import make_engine, make_session_factory
+from app.dependencies import get_current_user
 from app.exceptions import SeatHoldConflict
+from app.main import app
 from app.models.film import Film
 from app.models.hall import Hall
+from app.models.order import Order
 from app.models.seat import Seat, SeatType
 from app.models.seat_hold import SeatHold
 from app.models.showtime import Showtime, ShowtimeStatus
 from app.models.showtime_seat import ShowtimeSeat
+from app.models.ticket import Ticket
 from app.models.user import User
 from app.repositories.films import FilmRepository
 from app.repositories.hall import HallRepository
+from app.repositories.order import OrderRepository
 from app.repositories.seat import SeatRepository
 from app.repositories.seat_hold import SeatHoldRepository
 from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
+from app.repositories.ticket import TicketRepository
 from app.schemas.showtime import ShowtimeCreate
 from app.services.showtime import ShowtimeService
+
+
+@pytest.fixture
+async def order_api(hold_setup, monkeypatch):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        service = make_hold_service(session)
+        orders = []
+        for selected in (list(reversed(seat_ids[:2])), seat_ids[2:]):
+            hold = await service.hold_seats(
+                showtime_id=showtime_id, seat_ids=selected, user_id=users[0]
+            )
+            orders.append(
+                await service.confirm_hold(
+                    showtime_id=showtime_id, hold_id=hold.id, user_id=users[0]
+                )
+            )
+
+    def authenticate(user_id):
+        monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: User(id=user_id))
+
+    authenticate(users[0])
+    monkeypatch.setattr(app.state, "session_factory", factory, raising=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client, orders, seat_ids, users, authenticate
+
+
+@pytest.mark.anyio
+async def test_order_details_returns_all_tickets_in_seat_order(order_api):
+    client, orders, seat_ids, _, _ = order_api
+    response = await client.get(f"/orders/{orders[0].id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["order_id"] == str(orders[0].id)
+    assert [
+        (
+            ticket["showtime_seat_id"],
+            ticket["row_number"],
+            ticket["seat_number"],
+            ticket["price_rub"],
+        )
+        for ticket in body["tickets"]
+    ] == [(str(seat_ids[0]), 1, 1, 300), (str(seat_ids[1]), 1, 2, 300)]
+
+
+@pytest.mark.anyio
+async def test_foreign_order_is_indistinguishable_from_missing_order(order_api):
+    client, orders, _, users, authenticate = order_api
+    authenticate(users[1])
+    foreign = await client.get(f"/orders/{orders[0].id}")
+    missing = await client.get(f"/orders/{uuid4()}")
+    history = await client.get("/orders")
+
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.json() == missing.json() == {"detail": "Order not found"}
+    assert history.status_code == 200
+    assert history.json() == []
+
+
+@pytest.mark.anyio
+async def test_order_history_paginates_orders_with_multiple_tickets(order_api):
+    client, orders, _, _, _ = order_api
+    expected = sorted(orders, key=lambda order: (order.created_at, order.id), reverse=True)
+    for offset, order in enumerate(expected):
+        response = await client.get("/orders", params={"limit": 1, "offset": offset})
+        assert response.status_code == 200
+        assert [item["id"] for item in response.json()] == [str(order.id)]
 
 
 @pytest.mark.anyio
@@ -121,6 +196,8 @@ async def database():
     finally:
         async with factory.begin() as session:
             showtime_ids = select(Showtime.id).where(Showtime.hall_id == hall.id)
+            await session.execute(delete(Ticket).where(Ticket.showtime_id.in_(showtime_ids)))
+            await session.execute(delete(Order).where(Order.showtime_id.in_(showtime_ids)))
             await session.execute(
                 delete(ShowtimeSeat).where(ShowtimeSeat.showtime_id.in_(showtime_ids))
             )
@@ -161,6 +238,8 @@ async def test_create_showtime_and_seats_are_atomic(database, fail):
                 repository,
                 SeatRepository(session),
                 SeatHoldRepository(session),
+                OrderRepository(session),
+                TicketRepository(session),
             )
             await service.create(
                 ShowtimeCreate(
@@ -300,7 +379,7 @@ async def hold_setup(database):
                 vip_price_rub=500,
             )
         )
-        seats = await service.get_seats(show.id)
+        seats = await ShowtimeSeatRepository(session).get_seats(show.id)
     try:
         yield factory, show.id, [seat.id for seat in seats], [user.id for user in users]
     finally:
@@ -308,11 +387,13 @@ async def hold_setup(database):
             await session.execute(
                 update(ShowtimeSeat).where(ShowtimeSeat.showtime_id == show.id).values(hold_id=None)
             )
+            await session.execute(delete(Ticket).where(Ticket.showtime_id == show.id))
+            await session.execute(delete(Order).where(Order.showtime_id == show.id))
             await session.execute(delete(SeatHold).where(SeatHold.showtime_id == show.id))
             await session.execute(delete(User).where(User.id.in_([user.id for user in users])))
 
 
-def make_hold_service(session):
+def make_hold_service(session, ticket_repository=None):
     return ShowtimeService(
         ShowtimeRepository(session),
         FilmRepository(session),
@@ -320,6 +401,8 @@ def make_hold_service(session):
         ShowtimeSeatRepository(session),
         SeatRepository(session),
         SeatHoldRepository(session),
+        OrderRepository(session),
+        ticket_repository or TicketRepository(session),
     )
 
 
@@ -378,3 +461,110 @@ async def test_overlapping_holds_commit_only_one_group(hold_setup):
         assert (
             await session.scalars(select(SeatHold.id).where(SeatHold.showtime_id == showtime_id))
         ).all() == [winner.id]
+
+
+@pytest.mark.anyio
+async def test_concurrent_confirmation_creates_one_order_and_blocks_new_holds(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        hold = await make_hold_service(session).hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[:2], user_id=users[0]
+        )
+
+    async def confirm():
+        async with factory.begin() as session:
+            return await make_hold_service(session).confirm_hold(
+                showtime_id=showtime_id, hold_id=hold.id, user_id=users[0]
+            )
+
+    async with asyncio.timeout(10):
+        first, second = await asyncio.gather(confirm(), confirm())
+
+    assert first.id == second.id
+    assert first.user_id == users[0]
+    with pytest.raises(SeatHoldConflict):
+        async with factory.begin() as session:
+            await make_hold_service(session).hold_seats(
+                showtime_id=showtime_id, seat_ids=seat_ids[1:], user_id=users[1]
+            )
+
+    async with factory() as session:
+        assert (await session.scalars(select(Order.id).where(Order.hold_id == hold.id))).all() == [
+            first.id
+        ]
+        tickets = (await session.scalars(select(Ticket).where(Ticket.order_id == first.id))).all()
+        assert {ticket.showtime_seat_id: ticket.price_rub for ticket in tickets} == {
+            seat_id: 300 for seat_id in seat_ids[:2]
+        }
+        seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
+        assert all(seat.hold_id is None for seat in seats)
+
+
+@pytest.mark.anyio
+async def test_failed_ticket_write_rolls_back_order_and_keeps_hold(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        hold = await make_hold_service(session).hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[:2], user_id=users[0]
+        )
+
+    class FailingTicketRepository(TicketRepository):
+        async def add_tickets(self, tickets):
+            await super().add_tickets(tickets[:1])
+            tickets[1].price_rub = 0
+            return await super().add_tickets(tickets[1:])
+
+    with pytest.raises(IntegrityError) as error:
+        async with factory.begin() as session:
+            service = make_hold_service(session, FailingTicketRepository(session))
+            await service.confirm_hold(showtime_id=showtime_id, hold_id=hold.id, user_id=users[0])
+
+    assert error.value.driver_exception.constraint_name == "ck_tickets_price_positive"
+    async with factory() as session:
+        assert await session.scalar(select(Order.id).where(Order.hold_id == hold.id)) is None
+        assert (
+            await session.scalar(select(Ticket.id).where(Ticket.showtime_id == showtime_id)) is None
+        )
+        seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
+        assert [seat.hold_id for seat in seats] == [hold.id, hold.id, None]
+
+
+@pytest.mark.anyio
+async def test_seat_availability_distinguishes_sold_held_and_free_seats(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        service = make_hold_service(session)
+        sold = await service.hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[:1], user_id=users[0]
+        )
+        await service.confirm_hold(showtime_id=showtime_id, hold_id=sold.id, user_id=users[0])
+        held = await service.hold_seats(
+            showtime_id=showtime_id, seat_ids=seat_ids[1:2], user_id=users[1]
+        )
+
+    async with factory() as session:
+        seats = await make_hold_service(session).get_seats_with_availability(showtime_id)
+        assert [seat.id for seat in seats] == seat_ids
+        assert [seat.is_available for seat in seats] == [False, False, True]
+
+        at_expiry = await ShowtimeSeatRepository(session).get_seats_with_availability(
+            showtime_id, held.expires_at
+        )
+        assert [available for _, available in at_expiry] == [False, True, True]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_seat_availability_keeps_all_seats_when_sales_are_closed(hold_setup, cancelled):
+    factory, showtime_id, seat_ids, _ = hold_setup
+    changes = (
+        {"status": ShowtimeStatus.CANCELLED}
+        if cancelled
+        else {"booking_closes_at": datetime.now(UTC)}
+    )
+    async with factory.begin() as session:
+        await session.execute(update(Showtime).where(Showtime.id == showtime_id).values(**changes))
+        seats = await make_hold_service(session).get_seats_with_availability(showtime_id)
+
+    assert [seat.id for seat in seats] == seat_ids
+    assert [seat.is_available for seat in seats] == [False, False, False]
