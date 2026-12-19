@@ -12,6 +12,7 @@ from app.exceptions import (
     EmptyHall,
     FilmNotFound,
     HallNotFound,
+    IdempotencyKeyConflict,
     InvalidShowtimeSchedule,
     SeatHoldConflict,
     SeatHoldEmpty,
@@ -246,7 +247,11 @@ def test_hold_returns_created_hold_for_authenticated_user(showtime_api, monkeypa
     }
     assert datetime.fromisoformat(body["expires_at"]) == hold.expires_at
     service.hold_seats.assert_awaited_once_with(
-        user_id=user_id, showtime_id=showtime_id, seat_ids=[seat_id], user_birthdate=BIRTH_DATE
+        user_id=user_id,
+        showtime_id=showtime_id,
+        seat_ids=[seat_id],
+        user_birthdate=BIRTH_DATE,
+        idempotency_key=None,
     )
 
 
@@ -266,6 +271,34 @@ def test_hold_maps_conflicts(showtime_api, error, detail):
 
     assert response.status_code == 409
     assert response.json() == {"detail": detail}
+
+
+def test_hold_reads_idempotency_header_and_maps_conflict(showtime_api):
+    client, service = showtime_api
+    service.hold_seats.side_effect = IdempotencyKeyConflict
+    seat_id = uuid4()
+    response = client.post(
+        f"/showtimes/{uuid4()}/holds",
+        json=[str(seat_id)],
+        headers={"Idempotency-Key": "checkout-1"},
+    )
+
+    assert response.status_code == 409
+    assert service.hold_seats.await_args.kwargs["idempotency_key"] == "checkout-1"
+    assert service.hold_seats.await_args.kwargs["seat_ids"] == [seat_id]
+
+
+@pytest.mark.parametrize("key", ["", "x" * 129])
+def test_hold_rejects_invalid_idempotency_header(showtime_api, key):
+    client, service = showtime_api
+    response = client.post(
+        f"/showtimes/{uuid4()}/holds",
+        json=[str(uuid4())],
+        headers={"Idempotency-Key": key},
+    )
+
+    assert response.status_code == 422
+    service.hold_seats.assert_not_awaited()
 
 
 def test_confirmation_returns_order_for_current_user(showtime_api, monkeypatch):

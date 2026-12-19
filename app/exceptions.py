@@ -84,3 +84,7 @@ class SeatHoldAlreadyConfirmed(Exception):
 
 class AgeConflict(Exception):
     pass
+
+
+class IdempotencyKeyConflict(Exception):
+    pass

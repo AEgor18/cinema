@@ -28,6 +28,7 @@ def schedule_api(monkeypatch):
         SimpleNamespace(),
         SimpleNamespace(),
         SimpleNamespace(),
+        SimpleNamespace(),
     )
     monkeypatch.setitem(app.dependency_overrides, get_showtime_service, lambda: service)
     client = TestClient(app)
