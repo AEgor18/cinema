@@ -7,6 +7,7 @@ from app.exceptions import (
     EmptyHall,
     FilmNotFound,
     HallNotFound,
+    IdempotencyKeyConflict,
     InvalidShowtimeRange,
     InvalidShowtimeSchedule,
     OrderNotFound,
@@ -30,6 +31,7 @@ from app.repositories.hall import HallRepository
 from app.repositories.order import OrderRepository
 from app.repositories.seat import SeatRepository
 from app.repositories.seat_hold import SeatHoldRepository
+from app.repositories.seat_hold_request import SeatHoldRequestRepository
 from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.repositories.ticket import TicketRepository
@@ -51,6 +53,7 @@ class ShowtimeService:
         seat_hold_repository: SeatHoldRepository,
         order_repository: OrderRepository,
         ticket_repository: TicketRepository,
+        idempotency_repository: SeatHoldRequestRepository,
     ) -> None:
         self._showtime_repository = showtime_repository
         self._film_repository = film_repository
@@ -60,6 +63,7 @@ class ShowtimeService:
         self._seat_hold_repository = seat_hold_repository
         self._order_repository = order_repository
         self._ticket_repository = ticket_repository
+        self._idempotency_repository = idempotency_repository
 
     async def check_age(self, film_id: UUID, user_birthdate: date, event_date: datetime) -> None:
         film = await self._film_repository.get_by_id(film_id)
@@ -156,28 +160,54 @@ class ShowtimeService:
 
         return await self._showtime_repository.get_showtimes_by_film(film_id, start_time, end_time)
 
-    async def lock_seats(self, showtime_id: UUID, seat_ids: list[UUID]) -> list[ShowtimeSeat]:
-        seat_ids_set = set(seat_ids)
-
-        if len(seat_ids_set) == 0 or len(seat_ids_set) != len(seat_ids):
+    async def hold_seats(
+        self,
+        *,
+        user_id: UUID,
+        showtime_id: UUID,
+        seat_ids: list[UUID],
+        user_birthdate: date,
+        idempotency_key: str | None = None,
+    ) -> SeatHold:
+        if not seat_ids or len(set(seat_ids)) != len(seat_ids):
             raise ShowtimeSeatIds
+        showtime = await self.get_by_id(showtime_id)
 
-        showtime = await self._showtime_repository.get_by_id(showtime_id)
+        idempotency_hold = None
 
-        if showtime is None:
-            raise ShowtimeNotFound
+        if idempotency_key is not None:
+            sorted_seat_ids = sorted(seat_ids)
+            idempotency_hold = await self._idempotency_repository.try_claim(
+                user_id, idempotency_key, showtime_id, sorted_seat_ids
+            )
+
+            if idempotency_hold is None:
+                existing_hold = await self._idempotency_repository.get_by_key(
+                    user_id, idempotency_key
+                )
+
+                if existing_hold is None:
+                    raise RuntimeError("Claimed idempotency key could not be loaded")
+                if (
+                    existing_hold.showtime_id != showtime_id
+                    or existing_hold.seat_ids != sorted_seat_ids
+                ):
+                    raise IdempotencyKeyConflict
+
+                if existing_hold.hold_id is None:
+                    raise RuntimeError("Stored idempotency request has no hold")
+                seat_hold = await self._seat_hold_repository.get_by_id(
+                    user_id, existing_hold.hold_id
+                )
+                if seat_hold is None:
+                    raise RuntimeError("Stored idempotency request references an unavailable hold")
+                return seat_hold
 
         seats = await self._showtime_seat_repository.lock_seats(showtime_id, seat_ids)
 
-        if len(seats) != len(seat_ids_set):
+        if len(seats) != len(seat_ids):
             raise ShowtimeSeatIds
 
-        return seats
-
-    async def hold_seats(
-        self, *, user_id: UUID, showtime_id: UUID, seat_ids: list[UUID], user_birthdate: date
-    ) -> SeatHold:
-        seats = await self.lock_seats(showtime_id, seat_ids)
         if await self._ticket_repository.has_tickets_for_seats(list(seat.id for seat in seats)):
             raise SeatHoldConflict
 
@@ -193,7 +223,6 @@ class ShowtimeService:
         else:
             hold_seats = {}
 
-        showtime = await self.get_by_id(showtime_id)
         now = datetime.now(UTC)
 
         if showtime.booking_closes_at <= now or showtime.status == ShowtimeStatus.CANCELLED:
@@ -213,6 +242,9 @@ class ShowtimeService:
                 expires_at=now + timedelta(minutes=10),
             )
         )
+
+        if idempotency_hold is not None:
+            idempotency_hold.hold_id = seat_hold.id
 
         for seat in seats:
             seat.hold_id = seat_hold.id

@@ -65,6 +65,7 @@ def setup_service():
         SimpleNamespace(),
         SimpleNamespace(),
         SimpleNamespace(),
+        SimpleNamespace(),
     )
     return service, shows, films, halls
 

@@ -19,6 +19,7 @@ from app.repositories.hall import HallRepository
 from app.repositories.order import OrderRepository
 from app.repositories.seat import SeatRepository
 from app.repositories.seat_hold import SeatHoldRepository
+from app.repositories.seat_hold_request import SeatHoldRequestRepository
 from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.repositories.ticket import TicketRepository
@@ -160,6 +161,7 @@ def get_showtime_service(session: SessionDep) -> ShowtimeService:
         SeatHoldRepository(session),
         OrderRepository(session),
         TicketRepository(session),
+        SeatHoldRequestRepository(session),
     )
 
 

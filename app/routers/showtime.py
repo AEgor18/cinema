@@ -1,6 +1,7 @@
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, status
 
 from app.dependencies import CurrentAdminDep, CurrentUserDep, ShowtimeServiceDep
 from app.exceptions import (
@@ -8,6 +9,7 @@ from app.exceptions import (
     EmptyHall,
     FilmNotFound,
     HallNotFound,
+    IdempotencyKeyConflict,
     InvalidShowtimeSchedule,
     SeatHoldAlreadyConfirmed,
     SeatHoldConflict,
@@ -97,7 +99,11 @@ async def get_seats(service: ShowtimeServiceDep, showtime_id: UUID) -> list[Show
     status_code=status.HTTP_201_CREATED,
 )
 async def hold_seats(
-    user: CurrentUserDep, service: ShowtimeServiceDep, showtime_id: UUID, seat_ids: list[UUID]
+    user: CurrentUserDep,
+    service: ShowtimeServiceDep,
+    showtime_id: UUID,
+    seat_ids: list[UUID],
+    idempotency_key: Annotated[str | None, Header(min_length=1, max_length=128)] = None,
 ) -> SeatHoldRead:
     try:
         seat_hold = await service.hold_seats(
@@ -105,7 +111,13 @@ async def hold_seats(
             showtime_id=showtime_id,
             seat_ids=seat_ids,
             user_birthdate=user.birth_date,
+            idempotency_key=idempotency_key,
         )
+    except IdempotencyKeyConflict as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Idempotency key was already used for a different request",
+        ) from exc
     except ShowtimeNotFound as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

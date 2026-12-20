@@ -12,13 +12,14 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.db import make_engine, make_session_factory
 from app.dependencies import get_current_user
-from app.exceptions import AgeConflict, SeatHoldConflict
+from app.exceptions import AgeConflict, IdempotencyKeyConflict, SeatHoldConflict, ShowtimeSeatIds
 from app.main import app
 from app.models.film import Film
 from app.models.hall import Hall
 from app.models.order import Order
 from app.models.seat import Seat, SeatType
 from app.models.seat_hold import SeatHold
+from app.models.seat_hold_request import SeatHoldRequest
 from app.models.showtime import Showtime, ShowtimeStatus
 from app.models.showtime_seat import ShowtimeSeat
 from app.models.ticket import Ticket
@@ -28,6 +29,7 @@ from app.repositories.hall import HallRepository
 from app.repositories.order import OrderRepository
 from app.repositories.seat import SeatRepository
 from app.repositories.seat_hold import SeatHoldRepository
+from app.repositories.seat_hold_request import SeatHoldRequestRepository
 from app.repositories.showtime import ShowtimeRepository
 from app.repositories.showtime_seat import ShowtimeSeatRepository
 from app.repositories.ticket import TicketRepository
@@ -252,6 +254,7 @@ async def test_create_showtime_and_seats_are_atomic(database, fail):
                 SeatHoldRepository(session),
                 OrderRepository(session),
                 TicketRepository(session),
+                SeatHoldRequestRepository(session),
             )
             await service.create(
                 ShowtimeCreate(
@@ -401,6 +404,9 @@ async def hold_setup(database):
             )
             await session.execute(delete(Ticket).where(Ticket.showtime_id == show.id))
             await session.execute(delete(Order).where(Order.showtime_id == show.id))
+            await session.execute(
+                delete(SeatHoldRequest).where(SeatHoldRequest.showtime_id == show.id)
+            )
             await session.execute(delete(SeatHold).where(SeatHold.showtime_id == show.id))
             await session.execute(delete(User).where(User.id.in_([user.id for user in users])))
 
@@ -415,6 +421,7 @@ def make_hold_service(session, ticket_repository=None):
         SeatHoldRepository(session),
         OrderRepository(session),
         ticket_repository or TicketRepository(session),
+        SeatHoldRequestRepository(session),
     )
 
 
@@ -809,3 +816,120 @@ async def test_age_limit_rejects_day_before_birthday_and_accepts_birthday(hold_s
                 user_id=users[0],
                 user_birthdate=birthday,
             )
+
+
+@pytest.mark.anyio
+async def test_hold_request_key_is_unique_per_user(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        repo = SeatHoldRequestRepository(session)
+        created = await repo.try_claim(users[0], "request-1", showtime_id, seat_ids)
+        assert created is not None
+        assert created.hold_id is None
+
+    async with factory.begin() as session:
+        repo = SeatHoldRequestRepository(session)
+        assert await repo.try_claim(users[0], "request-1", showtime_id, seat_ids[:1]) is None
+        original = await repo.get_by_key(users[0], "request-1")
+        assert original is not None
+        assert (original.id, original.showtime_id, original.seat_ids) == (
+            created.id,
+            showtime_id,
+            seat_ids,
+        )
+        assert await repo.get_by_key(users[1], "request-1") is None
+        assert await repo.try_claim(users[1], "request-1", showtime_id, seat_ids) is not None
+
+
+@pytest.mark.anyio
+async def test_hold_request_key_can_be_reclaimed_after_rollback(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory() as session:
+        repo = SeatHoldRequestRepository(session)
+        assert await repo.try_claim(users[0], "request-1", showtime_id, seat_ids) is not None
+        await session.rollback()
+
+    async with factory.begin() as session:
+        repo = SeatHoldRequestRepository(session)
+        assert await repo.get_by_key(users[0], "request-1") is None
+        assert await repo.try_claim(users[0], "request-1", showtime_id, seat_ids) is not None
+
+
+@pytest.mark.anyio
+async def test_parallel_hold_request_claims_create_one_record(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+
+    async def claim():
+        async with factory.begin() as session:
+            repo = SeatHoldRequestRepository(session)
+            return await repo.try_claim(users[0], "request-1", showtime_id, seat_ids)
+
+    async with asyncio.timeout(10):
+        claims = await asyncio.gather(claim(), claim())
+
+    winners = [claim.id for claim in claims if claim is not None]
+    assert len(winners) == 1
+    async with factory() as session:
+        stored = await SeatHoldRequestRepository(session).get_by_key(users[0], "request-1")
+        assert stored is not None
+        assert stored.id == winners[0]
+
+
+@pytest.mark.anyio
+async def test_parallel_hold_replay_returns_same_result_and_rejects_changed_seats(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    selection = seat_ids[:2]
+
+    async def hold(selected):
+        async with factory.begin() as session:
+            return await make_hold_service(session).hold_seats(
+                user_id=users[0],
+                user_birthdate=ADULT_BIRTH_DATE,
+                showtime_id=showtime_id,
+                seat_ids=selected,
+                idempotency_key="parallel-hold",
+            )
+
+    async with asyncio.timeout(10):
+        first, replay = await asyncio.gather(hold(selection), hold(selection[::-1]))
+
+    assert (first.id, first.expires_at) == (replay.id, replay.expires_at)
+    with pytest.raises(IdempotencyKeyConflict):
+        await hold(seat_ids[1:])
+
+    async with factory.begin() as session:
+        expired = await session.get(SeatHold, first.id)
+        now = datetime.now(UTC)
+        expired.created_at = now - timedelta(minutes=11)
+        expired.expires_at = now - timedelta(minutes=1)
+        expires_at = expired.expires_at
+
+    replay = await hold(selection)
+    assert (replay.id, replay.expires_at) == (first.id, expires_at)
+
+
+@pytest.mark.anyio
+async def test_failed_hold_rolls_back_its_idempotency_key(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    with pytest.raises(ShowtimeSeatIds):
+        async with factory.begin() as session:
+            await make_hold_service(session).hold_seats(
+                user_id=users[0],
+                user_birthdate=ADULT_BIRTH_DATE,
+                showtime_id=showtime_id,
+                seat_ids=[uuid4()],
+                idempotency_key="retry-after-failure",
+            )
+
+    async with factory.begin() as session:
+        repo = SeatHoldRequestRepository(session)
+        assert await repo.get_by_key(users[0], "retry-after-failure") is None
+        hold = await make_hold_service(session).hold_seats(
+            user_id=users[0],
+            user_birthdate=ADULT_BIRTH_DATE,
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[:1],
+            idempotency_key="retry-after-failure",
+        )
+        request = await repo.get_by_key(users[0], "retry-after-failure")
+        assert request is not None and request.hold_id == hold.id
