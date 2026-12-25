@@ -66,6 +66,7 @@ def setup_service():
         SimpleNamespace(),
         SimpleNamespace(),
         SimpleNamespace(),
+        order_event_box=SimpleNamespace(),
     )
     return service, shows, films, halls
 

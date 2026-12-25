@@ -76,6 +76,22 @@ class StorageSettings(BaseSettings):
     s3_secret_key: SecretStr = Field(min_length=1)
 
 
+class RabbitMqSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="CINEMA_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    broker_url: str
+
+
+def get_rabbitmq_settings() -> RabbitMqSettings:
+    return RabbitMqSettings()  # type: ignore[call-arg]
+
+
 def get_storage_settings() -> StorageSettings:
     return StorageSettings()  # type: ignore[call-arg]
 

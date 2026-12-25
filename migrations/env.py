@@ -14,6 +14,7 @@ from app.models.email_verification_token import EmailVerificationToken  # noqa: 
 from app.models.film import Film  # noqa: F401
 from app.models.hall import Hall  # noqa: F401
 from app.models.order import Order  # noqa: F401
+from app.models.order_event_outbox import OrderEventBox  # noqa: F401
 from app.models.refresh_token import RefreshToken  # noqa: F401
 from app.models.seat import Seat  # noqa: F401
 from app.models.seat_hold import SeatHold  # noqa: F401

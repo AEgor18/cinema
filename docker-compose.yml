@@ -83,9 +83,29 @@ services:
             s3:
                 condition: service_healthy
 
+    rabbitmq:
+        profiles: [messaging]
+        image: rabbitmq:4.3-management
+        hostname: cinema-rabbitmq
+        environment:
+            RABBITMQ_DEFAULT_USER: ${CINEMA_RABBITMQ_USER:-cinema_local}
+            RABBITMQ_DEFAULT_PASS: ${CINEMA_RABBITMQ_PASSWORD:-cinema_local_dev}
+        ports:
+            - '127.0.0.1:${CINEMA_RABBITMQ_PORT:-5672}:5672'
+            - '127.0.0.1:${CINEMA_RABBITMQ_UI_PORT:-15672}:15672'
+        volumes:
+            - cinema_rabbitmq_data:/var/lib/rabbitmq
+        healthcheck:
+            test: ['CMD', 'rabbitmq-diagnostics', '-q', 'check_port_connectivity']
+            interval: 5s
+            timeout: 5s
+            retries: 12
+            start_period: 15s
+
 volumes:
     cinema_db_data:
     cinema_s3_data:
+    cinema_rabbitmq_data:
 
 secrets:
     s3_root_user:
