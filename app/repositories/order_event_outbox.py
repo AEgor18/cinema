@@ -1,6 +1,7 @@
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.order_event_outbox import OrderEventBox, OrderEventBoxType
@@ -25,3 +26,11 @@ class OrderEventOutboxRepository:
         )
 
         return await self._session.scalar(stmt)
+
+    async def mark_published(self, *, event_id: UUID, published_at: datetime) -> None:
+        stmt = (
+            update(OrderEventBox)
+            .where(OrderEventBox.id == event_id)
+            .values(published_at=published_at)
+        )
+        await self._session.execute(stmt)

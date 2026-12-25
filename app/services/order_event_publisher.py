@@ -31,6 +31,6 @@ class OrderEventPublisherService:
                 message_id=str(event.id),
             )
 
-            event.published_at = datetime.now(UTC)
+            await repository.mark_published(event_id=event.id, published_at=datetime.now(UTC))
 
             return True
