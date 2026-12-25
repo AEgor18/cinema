@@ -1,7 +1,7 @@
 import asyncio
 import os
 from datetime import UTC, date, datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from httpx2 import ASGITransport, AsyncClient
@@ -17,6 +17,7 @@ from app.main import app
 from app.models.film import Film
 from app.models.hall import Hall
 from app.models.order import Order
+from app.models.order_event_outbox import OrderEventBox, OrderEventBoxType
 from app.models.seat import Seat, SeatType
 from app.models.seat_hold import SeatHold
 from app.models.seat_hold_request import SeatHoldRequest
@@ -27,6 +28,7 @@ from app.models.user import User
 from app.repositories.film import FilmRepository
 from app.repositories.hall import HallRepository
 from app.repositories.order import OrderRepository
+from app.repositories.order_event_outbox import OrderEventOutboxRepository
 from app.repositories.seat import SeatRepository
 from app.repositories.seat_hold import SeatHoldRepository
 from app.repositories.seat_hold_request import SeatHoldRequestRepository
@@ -255,6 +257,7 @@ async def test_create_showtime_and_seats_are_atomic(database, fail):
                 OrderRepository(session),
                 TicketRepository(session),
                 SeatHoldRequestRepository(session),
+                OrderEventOutboxRepository(session),
             )
             await service.create(
                 ShowtimeCreate(
@@ -403,6 +406,10 @@ async def hold_setup(database):
                 update(ShowtimeSeat).where(ShowtimeSeat.showtime_id == show.id).values(hold_id=None)
             )
             await session.execute(delete(Ticket).where(Ticket.showtime_id == show.id))
+            order_ids = select(Order.id).where(Order.showtime_id == show.id)
+            await session.execute(
+                delete(OrderEventBox).where(OrderEventBox.order_id.in_(order_ids))
+            )
             await session.execute(delete(Order).where(Order.showtime_id == show.id))
             await session.execute(
                 delete(SeatHoldRequest).where(SeatHoldRequest.showtime_id == show.id)
@@ -422,6 +429,7 @@ def make_hold_service(session, ticket_repository=None):
         OrderRepository(session),
         ticket_repository or TicketRepository(session),
         SeatHoldRequestRepository(session),
+        OrderEventOutboxRepository(session),
     )
 
 
@@ -529,12 +537,50 @@ async def test_concurrent_confirmation_creates_one_order_and_blocks_new_holds(ho
         assert (await session.scalars(select(Order.id).where(Order.hold_id == hold.id))).all() == [
             first.id
         ]
+        event = (
+            await session.scalars(select(OrderEventBox).where(OrderEventBox.order_id == first.id))
+        ).one()
+        assert event.event_type is OrderEventBoxType.ORDER_CONFIRMED
+        assert event.published_at is None
         tickets = (await session.scalars(select(Ticket).where(Ticket.order_id == first.id))).all()
         assert {ticket.showtime_seat_id: ticket.price_rub for ticket in tickets} == {
             seat_id: 300 for seat_id in seat_ids[:2]
         }
         seats = await ShowtimeSeatRepository(session).get_seats(showtime_id)
         assert all(seat.hold_id is None for seat in seats)
+
+
+@pytest.mark.anyio
+async def test_rollback_discards_order_tickets_and_flushed_event(hold_setup):
+    factory, showtime_id, seat_ids, users = hold_setup
+    async with factory.begin() as session:
+        hold = await make_hold_service(session).hold_seats(
+            showtime_id=showtime_id,
+            seat_ids=seat_ids[:2],
+            user_id=users[0],
+            user_birthdate=ADULT_BIRTH_DATE,
+        )
+
+    async with factory() as session:
+        order = await make_hold_service(session).confirm_hold(
+            showtime_id=showtime_id,
+            hold_id=hold.id,
+            user_id=users[0],
+            user_birthdate=ADULT_BIRTH_DATE,
+        )
+        order_id = order.id
+        await session.flush()
+        event_id = (
+            await session.scalars(
+                select(OrderEventBox.id).where(OrderEventBox.order_id == order_id)
+            )
+        ).one()
+        await session.rollback()
+
+    async with factory() as session:
+        assert await session.get(Order, order_id) is None
+        assert await session.get(OrderEventBox, event_id) is None
+        assert await session.scalar(select(Ticket.id).where(Ticket.order_id == order_id)) is None
 
 
 @pytest.mark.anyio
@@ -726,8 +772,9 @@ async def test_cancel_expired_hold_preserves_seat_reassigned_to_another_user(
 
 
 @pytest.mark.anyio
-async def test_cancel_confirmed_hold_preserves_purchase(cancel_api):
+async def test_cancel_confirmed_hold_preserves_purchase(cancel_api, hold_setup):
     client, path, _, _ = cancel_api
+    factory, _, _, _ = hold_setup
     original = await client.post(f"{path}/confirm")
     assert original.status_code == 200
 
@@ -735,6 +782,13 @@ async def test_cancel_confirmed_hold_preserves_purchase(cancel_api):
     assert cancellation.status_code == 409
     assert cancellation.json() == {"detail": "Seat hold is already confirmed"}
     assert (await client.post(f"{path}/confirm")).json() == original.json()
+    async with factory() as session:
+        order_id = UUID(original.json()["id"])
+        event = (
+            await session.scalars(select(OrderEventBox).where(OrderEventBox.order_id == order_id))
+        ).one()
+        assert event.event_type is OrderEventBoxType.ORDER_CONFIRMED
+        assert event.published_at is None
 
 
 @pytest.mark.anyio

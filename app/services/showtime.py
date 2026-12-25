@@ -29,6 +29,7 @@ from app.models.ticket import Ticket
 from app.repositories.film import FilmRepository
 from app.repositories.hall import HallRepository
 from app.repositories.order import OrderRepository
+from app.repositories.order_event_outbox import OrderEventOutboxRepository
 from app.repositories.seat import SeatRepository
 from app.repositories.seat_hold import SeatHoldRepository
 from app.repositories.seat_hold_request import SeatHoldRequestRepository
@@ -54,6 +55,7 @@ class ShowtimeService:
         order_repository: OrderRepository,
         ticket_repository: TicketRepository,
         idempotency_repository: SeatHoldRequestRepository,
+        order_event_box: OrderEventOutboxRepository,
     ) -> None:
         self._showtime_repository = showtime_repository
         self._film_repository = film_repository
@@ -64,6 +66,7 @@ class ShowtimeService:
         self._order_repository = order_repository
         self._ticket_repository = ticket_repository
         self._idempotency_repository = idempotency_repository
+        self._order_event_box = order_event_box
 
     async def check_age(self, film_id: UUID, user_birthdate: date, event_date: datetime) -> None:
         film = await self._film_repository.get_by_id(film_id)
@@ -299,6 +302,8 @@ class ShowtimeService:
 
         for seat in showtime_seats:
             seat.hold_id = None
+
+        await self._order_event_box.add_order_confirmed(created_order.id)
 
         return created_order
 
